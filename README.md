@@ -1,64 +1,123 @@
 # Chronospp Studio
 
-Chronospp 语言的 Windows 桌面编辑器。纯 Win32 API 写的，**没有任何外部依赖**，单个 exe 直接跑。
+Chronospp 语言的轻量编辑器。**Windows 版纯 Win32，Linux 版纯 GTK3**，没有 Qt、没有 .NET、没有 Electron。
 
-![界面风格](https://img.shields.io/badge/风格-VS%20Code%20Dark%2B-007acc)
-![依赖](https://img.shields.io/badge/依赖-零-green)
-![大小](https://img.shields.io/badge/体积-约%20150%20KB-blue)
+![版本](https://img.shields.io/badge/版本-1.2.1-007acc)
+![平台](https://img.shields.io/badge/平台-Windows%20%7C%20Linux-blue)
+![许可](https://img.shields.io/badge/许可-MIT-green)
+
+```
+┌──────────────────────────────────────────────────┐
+│ ◀ Chronospp Studio          F5 运行  Ctrl+B 编译 │
+├──────────┬───────────────────────────────────────┤
+│ 资源管理器│ untitled                              │
+│          │  1 │ // 计算斐波那契数列              │
+│ untitled │  2 │ int fib(int n) {                  │
+│  .chpp   │  3 │     if n <= 1 { return n }        │
+│          │  4 │     return fib(n-1) + fib(n-2)    │
+│          │  5 │ }                                 │
+│          ├───────────────────────────────────────┤
+│          │ 输出                                   │
+│          │ fib(0) = 0                            │
+│          │ fib(1) = 1                            │
+├──────────┴───────────────────────────────────────┤
+│ untitled.chpp                          Chronospp │
+└──────────────────────────────────────────────────┘
+```
 
 ## 特点
 
-- **VS Code Dark+ 配色**：关键字蓝、字符串橙、数字绿、注释灰绿
-- **语法高亮**：实时着色，支持 `.chpp` / `.chr` / `.px`
+- **VS Code Dark+ 配色** — 关键字蓝、字符串橙、数字绿、注释灰绿
+- **实时语法高亮** — `.chpp` / `.chr` / `.px` 都认
 - **行号 + 当前行高亮**
-- **一键运行**：按 F5，输出显示在底部面板
-- **一键编译**：按 Ctrl+B，生成独立 exe
-- **零依赖**：不用 Qt、不用 .NET、不用 WebView，纯 Win32 + GDI
-- **单文件**：编译出来就是一个 exe，约 150 KB
+- **F5 运行** — 输出显示在底部面板，不弹黑框
+- **Ctrl+B 编译** — 生成独立可执行文件
+- **内置设置** — 字号、Tab 宽度、自动换行、自动保存、行号、状态栏、中英文切换
+- **检查更新** — 直接查 GitHub Releases
+- **零运行时依赖** — Windows 静态链接，单个 exe 直接跑；Linux 只依赖系统自带的 GTK3
+
+## 安装
+
+### Windows
+
+| 方式 | 文件 | 说明 |
+|------|------|------|
+| **安装包** | `ChronosppStudio-1.2.1-windows-amd64.msi` | 双击走向导，建桌面和开始菜单快捷方式，可勾选加入 PATH |
+| **便携版** | `ChronosppStudio.exe` | 单文件，放哪都能跑 |
+| **压缩包** | `ChronosppStudio-windows.zip` | exe + 说明 + 示例 |
+
+### Linux
+
+```bash
+sudo dpkg -i chronospp-studio_1.2.1_amd64.deb
+```
+
+装完在应用菜单里找「Chronospp Studio」，或直接运行 `chronospp-studio`。
+
+也可以下载裸二进制 `ChronosppStudio-linux-amd64` 直接执行（需要系统装有 GTK3）。
+
+### 还要装 chpp
+
+Studio 本身不含解释器，运行和编译都靠 `chpp`：
+
+1. 从 [Chronospp 主仓库](https://github.com/polear234/chronospp/releases) 下载 `chpp`
+2. 放到 Studio 同目录，或者放进 PATH
+
+> Linux 的 deb 包里已经把 `chpp` 写成推荐依赖，`apt install chronospp-studio` 时会一并装上。
 
 ## 快速开始
 
-1. 从 [Releases](https://github.com/polear234/chronospp-studio/releases) 下载 `ChronosppStudio.exe`
-2. 把它和 `chpp.exe` 放在**同一个目录**
-3. 双击运行，写代码，按 F5
+1. 装好 Studio 和 `chpp`
+2. 打开 Studio，写一段代码
+3. 按 **F5** 运行
 
-> `chpp.exe` 从 [Chronospp 主仓库](https://github.com/polear234/chronospp/releases) 下载。
+```chronos
+fn main() {
+    let name = "Chronospp"
+    prints << "Hello, " + name + "!"
+}
+main()
+```
 
 ## 快捷键
 
 | 按键 | 功能 |
 |------|------|
 | `F5` | 运行 |
-| `Ctrl+B` | 编译成 exe |
-| `Ctrl+S` | 保存 |
-| `Ctrl+O` | 打开 |
+| `Ctrl+B` | 编译成可执行文件 |
 | `Ctrl+N` | 新建 |
+| `Ctrl+O` | 打开 |
+| `Ctrl+S` | 保存 |
+| `Ctrl+,` | 首选项 |
+
+菜单里的其它功能（另存为、清空输出、缩放、撤销重做等）直接用鼠标点，没有绑快捷键。
+
+> 保存、打开这些操作用的是系统标准对话框，撤销/重做/剪切/复制/粘贴走的是系统文本框自带的行为。
 
 ## 菜单
 
-**文件**
+- **文件** — 新建、打开、保存、另存为、运行、编译、清空输出、检查更新、首选项、关于
+- **编辑** — 撤销、重做、剪切、复制、粘贴、全选
+- **查看** — 显示侧栏、显示输出面板、清空输出、放大、缩小、重置缩放
+- **设置** — 首选项、快捷键说明、关于
 
-- 新建 / 打开 / 保存 / 另存为
-- 运行（F5）
-- 编译（Ctrl+B）
-- 清空输出
+## 配置文件
 
-## 界面说明
+| 平台 | 路径 |
+|------|------|
+| Windows | `%APPDATA%\ChronosppStudio\settings.ini` |
+| Linux | `~/.config/chronospp-studio/settings.conf` |
 
-```
-┌─────────────────────────────────────────────┐
-│ ● Chronospp Studio          F5 运行  Ctrl+B 编译 │  ← 工具栏
-├─────────────────────────────────────────────┤
-│  1 │ fn main() {                            │
-│  2 │     print("Hello, Chronospp!")         │  ← 代码区
-│  3 │ }                                      │
-│  4 │ main()                                 │
-├─────────────────────────────────────────────┤
-│ > 运行 C:\code\main.chpp                    │  ← 输出面板
-│ Hello, Chronospp!                           │
-├─────────────────────────────────────────────┤
-│ C:\code\main.chpp                           │  ← 状态栏
-└─────────────────────────────────────────────┘
+纯文本键值对，可以直接改：
+
+```ini
+lang=0            # 0 中文，1 English
+fontSize=14
+showLineNumbers=1
+showStatusBar=1
+wrapLines=0
+autoSave=0
+tabWidth=4
 ```
 
 ## 自己编译
@@ -68,33 +127,59 @@ Chronospp 语言的 Windows 桌面编辑器。纯 Win32 API 写的，**没有任
 ```bash
 g++ -O2 -municode -mwindows -static -static-libgcc -static-libstdc++ \
     src/studio_win32.cpp -o ChronosppStudio.exe \
-    -lcomctl32 -lshlwapi -lcomdlg32 -lgdi32 -luser32 -lshell32
+    -lcomctl32 -lshlwapi -lcomdlg32 -lgdi32 -luser32 -lshell32 \
+    -lwinhttp -lurlmon
 ```
 
 装 MinGW：
 
-- 下载 [MSYS2](https://www.msys2.org/)，然后 `pacman -S mingw-w64-x86_64-gcc`
+- [MSYS2](https://www.msys2.org/) → `pacman -S mingw-w64-x86_64-gcc`
 - 或 `choco install mingw`
 
-### 交叉编译（Linux / macOS）
+### Linux（GTK3）
 
 ```bash
-sudo apt install mingw-w64        # Ubuntu
-brew install mingw-w64            # macOS
+sudo apt install libgtk-3-dev
+g++ -O2 src/studio_gtk.cpp -o ChronosppStudio-linux \
+    $(pkg-config --cflags --libs gtk+-3.0)
+```
+
+### 交叉编译
+
+```bash
+sudo apt install mingw-w64    # Ubuntu
+brew install mingw-w64        # macOS
 
 ./build.sh
 ```
 
+## 打包
+
+仓库里带了两套安装包的构建脚本，CI 会自动跑：
+
+```bash
+# Linux deb（本地也能跑）
+./packaging/deb/build-deb.sh dist/ChronosppStudio-linux-amd64 1.2.1 amd64 dist
+
+# Windows msi（需要 WiX v3，在 Windows 上执行）
+candle.exe -dsource=ChronosppStudio.exe -dversion=1.2.1 -darch=amd64 \
+           -dlicense=LICENSE.rtf -dicon=studio.ico \
+           -out obj\studio.wixobj packaging/msi/chronospp-studio.wxs
+light.exe -ext WixUIExtension -out ChronosppStudio-1.2.1-windows-amd64.msi \
+          obj\studio.wixobj
+```
+
 ## 已知限制
 
-- **只有 Windows**：用的是 Win32 API，Linux/macOS 需要另写（或等 Wails 版本）
-- **中文显示**：需要系统装了 Consolas 或等宽字体；中文注释能显示，但等宽效果不如纯英文
-- **没有多标签**：一次编辑一个文件
-- **没有自动补全**：就是个轻量编辑器
+- **一次编辑一个文件** — 标签栏只显示当前文件，没有真正的多标签
+- **没有调试器** — 没有断点、单步、变量监视
+- **没有自动补全** — 没有 LSP，没有函数跳转
+- **没有项目管理** — 左侧只是当前文件的列表，不是目录树
+- **中文等宽** — 依赖系统字体，中文注释能显示但宽度对齐不如纯英文
 
 ## 为什么不叫 IDE
 
-因为真的不是。它没有调试器、没有项目管理、没有插件系统。就是个**能跑代码的编辑器**，够用就好。
+因为它没有调试器、没有项目管理、没有插件系统。就是个**能跑代码的编辑器**，开箱即用，够用就好。
 
 ## 许可
 

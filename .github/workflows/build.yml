@@ -34,18 +34,6 @@ jobs:
           Write-Host "编译器: $($g.Source)"
           "bin=$($g.Source)" >> $env:GITHUB_OUTPUT
 
-      - name: 编译 Studio
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-          & g++ -O2 -municode -mwindows -static -static-libgcc -static-libstdc++ `
-            "src/studio_win32.cpp" `
-            -o "dist/ChronosppStudio.exe" `
-            -lcomctl32 -lshlwapi -lcomdlg32 -lgdi32 -luser32 -lshell32 -lwinhttp -lurlmon
-          if ($LASTEXITCODE -ne 0) { throw "编译失败" }
-          $f = Get-Item "dist/ChronosppStudio.exe"
-          Write-Host "✓ $($f.Name)  $([math]::Round($f.Length/1KB)) KB"
-
       - name: 读版本号
         id: ver
         shell: pwsh
@@ -53,10 +41,29 @@ jobs:
           if ($env:GITHUB_REF_TYPE -eq 'tag') {
             $V = $env:GITHUB_REF_NAME -replace '^v',''
           } else {
-            $V = '1.1.0'
+            $V = '0.0.0'
           }
           "version=$V" >> $env:GITHUB_OUTPUT
           Write-Host "版本: $V"
+
+      - name: 编译 Studio
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          # 用 tag 覆盖源码里的版本号，避免检查更新误报
+          $v = "${{ steps.ver.outputs.version }}"
+          if ($v -and $v -ne '0.0.0') {
+            (Get-Content "src/studio_win32.cpp") -replace '#define STUDIO_VERSION      L"[^"]*"',
+              "#define STUDIO_VERSION      L`"$v`"" | Set-Content "src/studio_win32.cpp" -Encoding UTF8
+            Write-Host "已注入版本: $v"
+          }
+          & g++ -O2 -municode -mwindows -static -static-libgcc -static-libstdc++ `
+            "src/studio_win32.cpp" `
+            -o "dist/ChronosppStudio.exe" `
+            -lcomctl32 -lshlwapi -lcomdlg32 -lgdi32 -luser32 -lshell32 -lwinhttp -lurlmon
+          if ($LASTEXITCODE -ne 0) { throw "编译失败" }
+          $f = Get-Item "dist/ChronosppStudio.exe"
+          Write-Host "✓ $($f.Name)  $([math]::Round($f.Length/1KB)) KB"
 
       - name: Locate WiX Toolset
         id: wix
@@ -139,12 +146,17 @@ jobs:
           if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
             echo "version=${GITHUB_REF_NAME#v}" >> $GITHUB_OUTPUT
           else
-            echo "version=1.1.0" >> $GITHUB_OUTPUT
+            echo "version=0.0.0" >> $GITHUB_OUTPUT
           fi
 
       - name: 编译 Linux 版
         run: |
           mkdir -p dist
+          V="${{ steps.ver.outputs.version }}"
+          if [ -n "$V" ] && [ "$V" != "0.0.0" ]; then
+            sed -i "s|#define STUDIO_VERSION \"[^\"]*\"|#define STUDIO_VERSION \"$V\"|" src/studio_gtk.cpp
+            echo "已注入版本: $V"
+          fi
           if [ "${{ matrix.arch }}" = "amd64" ]; then
             g++ -O2 src/studio_gtk.cpp -o dist/ChronosppStudio-linux-amd64 \
               $(pkg-config --cflags --libs gtk+-3.0)

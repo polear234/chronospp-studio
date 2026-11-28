@@ -775,7 +775,7 @@ void OnPreferences(GtkMenuItem*, gpointer) {
 //  自更新（Linux 版）
 // ══════════════════════════════════════════
 
-#define STUDIO_VERSION "1.0.0"
+#define STUDIO_VERSION "1.2.1"
 
 // 用 curl 或 wget 取 URL 内容
 std::string HttpFetch(const std::string& url) {
@@ -900,7 +900,7 @@ void OnCheckUpdate(GtkMenuItem*, gpointer) {
 void OnAbout(GtkMenuItem*, gpointer) {
     GtkWidget* d = gtk_about_dialog_new();
     gtk_about_dialog_set_program_name(GTK_ABOUT_DIALOG(d), "Chronospp Studio");
-    gtk_about_dialog_set_version(GTK_ABOUT_DIALOG(d), "1.0.0");
+    gtk_about_dialog_set_version(GTK_ABOUT_DIALOG(d), STUDIO_VERSION);
     gtk_about_dialog_set_comments(GTK_ABOUT_DIALOG(d),
         "Chronospp 语言的轻量编辑器\n纯 GTK3 实现，无外部依赖");
     gtk_about_dialog_set_license_type(GTK_ABOUT_DIALOG(d), GTK_LICENSE_MIT_X11);
