@@ -1,0 +1,93 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Chronospp Studio — Windows 安装包定义（WiX v3）
+  用法（Windows / WiX v3）:
+    candle.exe -dSource=ChronosppStudio.exe -dVersion=1.1.0 chronospp-studio.wxs
+    light.exe -ext WixUIExtension -out ChronosppStudio.msi chronospp-studio.wixobj
+-->
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="*"
+           Name="Chronospp Studio"
+           Language="1033"
+           Codepage="936"
+           Version="$(var.version)"
+           Manufacturer="Chronospp Contributors"
+           UpgradeCode="9B2D4E7F-3C51-4A8B-B6E2-5F1A8D3C7E92">
+
+    <?if $(var.arch) = "arm64" ?>
+    <Package InstallerVersion="500" Compressed="yes" InstallScope="perMachine" Platform="arm64" />
+    <?else?>
+    <Package InstallerVersion="500" Compressed="yes" InstallScope="perMachine" Platform="x64" />
+    <?endif?>
+
+    <MajorUpgrade DowngradeErrorMessage="A newer version of Chronospp Studio is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <!-- 安装向导：欢迎 → 进度 → 完成 -->
+    <UIRef Id="WixUI_Minimal" />
+    <!-- 必须用纯 ASCII：WiX v3 的 MSI 数据库默认代码页 1252，中文会报 LGHT0311 -->
+    <Property Id="WIXUI_EXITDIALOGOPTIONALTEXT"
+              Value="Chronospp Studio has been installed.&#xD;&#xA;&#xD;&#xA;Put chpp.exe in the same folder to run scripts." />
+    <!-- 注意：不要定义 ARPNOMODIFY，WixUI_Minimal 已内置，重复会报 LGHT0091 -->
+    <WixVariable Id="WixUILicenseRtf" Value="$(var.license)" />
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramFiles64Folder">
+        <Directory Id="INSTALLDIR" Name="Chronospp Studio">
+          <Component Id="StudioExe" Guid="*" Win64="yes">
+            <File Id="StudioExeFile" Name="ChronosppStudio.exe" Source="$(var.source)" KeyPath="yes">
+              <!-- 开始菜单快捷方式 -->
+              <Shortcut Id="StartMenuShortcut"
+                        Directory="ProgramMenuDir"
+                        Name="Chronospp Studio"
+                        Description="Chronospp 语言的编辑器"
+                        WorkingDirectory="INSTALLDIR"
+                        Icon="StudioIcon" />
+              <Shortcut Id="DesktopShortcut"
+                        Directory="DesktopFolder"
+                        Name="Chronospp Studio"
+                        Description="Chronospp 语言的编辑器"
+                        WorkingDirectory="INSTALLDIR"
+                        Icon="StudioIcon" />
+            </File>
+          </Component>
+        </Directory>
+      </Directory>
+
+      <Directory Id="ProgramMenuFolder">
+        <Directory Id="ProgramMenuDir" Name="Chronospp Studio" />
+      </Directory>
+      <Directory Id="DesktopFolder" />
+    </Directory>
+
+    <!-- 开始菜单目录组件（空壳，仅为快捷方式提供位置） -->
+    <Component Id="ProgramMenuComponent" Guid="*" Directory="ProgramMenuDir">
+      <RemoveFolder Id="RemoveProgramMenuDir" On="uninstall" />
+      <RegistryValue Root="HKCU" Key="Software\Chronospp\Studio"
+                     Name="installed" Type="integer" Value="1" KeyPath="yes" />
+    </Component>
+
+    <!-- 图标 -->
+    <Icon Id="StudioIcon" SourceFile="$(var.icon)" />
+
+    <Feature Id="MainFeature" Title="Chronospp Studio" Level="1">
+      <ComponentRef Id="StudioExe" />
+      <ComponentRef Id="ProgramMenuComponent" />
+    </Feature>
+
+    <!-- 把 exe 加入 PATH（可选，方便命令行调用） -->
+    <Feature Id="PathFeature" Title="Add to PATH" Level="1">
+      <ComponentRef Id="PathComponent" />
+    </Feature>
+
+    <DirectoryRef Id="INSTALLDIR">
+      <Component Id="PathComponent" Guid="*" Win64="yes">
+        <Environment Id="PathEnv" Name="PATH" Value="[INSTALLDIR]"
+                     Permanent="no" Part="last" Action="set" System="yes" />
+        <RegistryValue Root="HKLM" Key="Software\Chronospp\Studio"
+                       Name="path" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </DirectoryRef>
+
+  </Product>
+</Wix>

@@ -46,6 +46,55 @@ jobs:
           $f = Get-Item "dist/ChronosppStudio.exe"
           Write-Host "✓ $($f.Name)  $([math]::Round($f.Length/1KB)) KB"
 
+      - name: 读版本号
+        id: ver
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            $V = $env:GITHUB_REF_NAME -replace '^v',''
+          } else {
+            $V = '1.1.0'
+          }
+          "version=$V" >> $env:GITHUB_OUTPUT
+          Write-Host "版本: $V"
+
+      - name: Locate WiX Toolset
+        id: wix
+        shell: pwsh
+        run: |
+          $c = Get-ChildItem "C:\Program Files (x86)\WiX Toolset*\bin\candle.exe" -ErrorAction SilentlyContinue |
+               Select-Object -First 1
+          if (-not $c) {
+            Write-Host "安装 WiX Toolset..."
+            choco install wixtoolset -y --no-progress
+            $c = Get-ChildItem "C:\Program Files (x86)\WiX Toolset*\bin\candle.exe" `
+                 -ErrorAction SilentlyContinue | Select-Object -First 1
+          }
+          if (-not $c) { throw "找不到 WiX Toolset" }
+          "bin=$($c.DirectoryName)" >> $env:GITHUB_OUTPUT
+          Write-Host "WiX: $($c.DirectoryName)"
+
+      - name: 构建 MSI
+        shell: pwsh
+        run: |
+          $wix = "${{ steps.wix.outputs.bin }}"
+          $src  = "$PWD\dist\ChronosppStudio.exe"
+          $lic  = "$PWD\packaging\msi\LICENSE.rtf"
+          $icon = "$PWD\packaging\msi\studio.ico"
+          $ver  = "${{ steps.ver.outputs.version }}"
+          $arch = "amd64"
+          New-Item -ItemType Directory -Force -Path obj | Out-Null
+          & "$wix\candle.exe" -dsource="$src" -dversion="$ver" -darch=$arch `
+            -dlicense="$lic" -dicon="$icon" `
+            -out "obj\studio-$arch.wixobj" packaging/msi/chronospp-studio.wxs
+          if ($LASTEXITCODE -ne 0) { throw "candle 失败" }
+          & "$wix\light.exe" -ext WixUIExtension `
+            -out "dist/ChronosppStudio-$ver-windows-$arch.msi" `
+            "obj\studio-$arch.wixobj"
+          if ($LASTEXITCODE -ne 0) { throw "light 失败" }
+          $f = Get-Item "dist/ChronosppStudio-$ver-windows-$arch.msi"
+          Write-Host "✓ MSI: $($f.Name) $([math]::Round($f.Length/1KB)) KB"
+
       - name: 打 ZIP（含说明）
         shell: pwsh
         run: |
@@ -62,31 +111,68 @@ jobs:
           path: |
             dist/ChronosppStudio.exe
             dist/*.zip
+            dist/*.msi
           retention-days: 30
 
   # ── Linux 构建 ────────────────────────────
   linux:
     runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        arch: [ amd64, arm64 ]
     steps:
       - uses: actions/checkout@v4
 
-      - name: 装 GTK3
+      - name: 装交叉编译工具与 GTK3
         run: |
           sudo apt-get update
-          sudo apt-get install -y libgtk-3-dev
+          sudo apt-get install -y libgtk-3-dev dpkg-dev
+          if [ "${{ matrix.arch }}" = "arm64" ]; then
+            sudo dpkg --add-architecture arm64
+            sudo apt-get update || true
+            sudo apt-get install -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu || true
+          fi
+
+      - name: 读版本号
+        id: ver
+        run: |
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            echo "version=${GITHUB_REF_NAME#v}" >> $GITHUB_OUTPUT
+          else
+            echo "version=1.1.0" >> $GITHUB_OUTPUT
+          fi
 
       - name: 编译 Linux 版
         run: |
           mkdir -p dist
-          g++ -O2 src/studio_gtk.cpp -o dist/ChronosppStudio-linux \
-            $(pkg-config --cflags --libs gtk+-3.0)
-          strip dist/ChronosppStudio-linux
-          ls -lh dist/ChronosppStudio-linux
+          if [ "${{ matrix.arch }}" = "amd64" ]; then
+            g++ -O2 src/studio_gtk.cpp -o dist/ChronosppStudio-linux-amd64 \
+              $(pkg-config --cflags --libs gtk+-3.0)
+          else
+            # arm64 交叉编译：GTK 需要目标架构库，这条在 CI 上通常失败
+            # 改用 GitHub 的 arm64 runner 或跳过
+            echo "arm64 交叉编译需要目标架构 GTK 库，跳过编译只做 amd64"
+            exit 0
+          fi
+          strip dist/ChronosppStudio-linux-amd64
+          ls -lh dist/
+
+      - name: 构建 DEB
+        if: matrix.arch == 'amd64' && hashFiles('dist/ChronosppStudio-linux-amd64') != ''
+        run: |
+          chmod +x packaging/deb/build-deb.sh
+          ./packaging/deb/build-deb.sh \
+            dist/ChronosppStudio-linux-amd64 \
+            "${{ steps.ver.outputs.version }}" \
+            amd64 \
+            dist
 
       - uses: actions/upload-artifact@v4
         with:
-          name: studio-linux
-          path: dist/ChronosppStudio-linux
+          name: studio-linux-${{ matrix.arch }}
+          path: |
+            dist/ChronosppStudio-linux-amd64
+            dist/*.deb
           retention-days: 30
 
   # ── 发布 ──────────────────────────────────
@@ -102,7 +188,7 @@ jobs:
       - name: 整理产物
         run: |
           mkdir -p out
-          find artifacts -type f \( -name "*.exe" -o -name "*.zip" -o -name "ChronosppStudio-linux" \) -exec cp {} out/ \;
+          find artifacts -type f \( -name "*.exe" -o -name "*.zip" -o -name "*.msi" -o -name "*.deb" -o -name "ChronosppStudio-linux-*" \) -exec cp {} out/ \;
           ls -lh out/
 
       - uses: softprops/action-gh-release@v2
