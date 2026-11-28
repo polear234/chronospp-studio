@@ -8,11 +8,18 @@
 //
 // VS Code Dark+ 配色，支持语法高亮、行号、运行、编译。
 
+#ifndef UNICODE
 #define UNICODE
+#endif
+#ifndef _UNICODE
 #define _UNICODE
+#endif
 #define WIN32_LEAN_AND_MEAN
 
 #include <windows.h>
+#include <winhttp.h>
+#include <urlmon.h>
+#include <shellapi.h>
 #include <commctrl.h>
 #include <commdlg.h>
 #include <shlwapi.h>
@@ -26,6 +33,8 @@
 #pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "shlwapi.lib")
 #pragma comment(lib, "comdlg32.lib")
+#pragma comment(lib, "winhttp.lib")
+#pragma comment(lib, "urlmon.lib")
 
 // ── 配色 ─────────────────────────────────
 #define CLR_BG          RGB(30, 30, 30)
@@ -58,6 +67,67 @@ HFONT g_hFontMono;
 HFONT g_hFontUI;
 std::wstring g_filePath;
 bool g_dirty = false;
+
+// ── 设置 ────────────────────────────────
+struct Settings {
+    int lang = 0;              // 0=中文 1=英文
+    int fontSize = 15;
+    bool showLineNumbers = true;
+    bool showStatusBar = true;
+    bool wrapLines = false;
+    bool autoSave = false;
+    int tabWidth = 4;
+};
+Settings g_settings;
+
+std::wstring ConfigPath() {
+    wchar_t buf[MAX_PATH];
+    DWORD n = GetEnvironmentVariableW(L"APPDATA", buf, MAX_PATH);
+    if (n == 0) return L"settings.ini";
+    return std::wstring(buf) + L"\\ChronosppStudio\\settings.ini";
+}
+
+void SaveSettings() {
+    std::wstring path = ConfigPath();
+    // 建目录
+    size_t slash = path.find_last_of(L'\\');
+    if (slash != std::wstring::npos) {
+        std::wstring dir = path.substr(0, slash);
+        CreateDirectoryW(dir.c_str(), nullptr);
+    }
+    FILE* f = _wfopen(path.c_str(), L"w, ccs=UTF-8");
+    if (!f) return;
+    fwprintf(f, L"lang=%d\n", g_settings.lang);
+    fwprintf(f, L"fontSize=%d\n", g_settings.fontSize);
+    fwprintf(f, L"showLineNumbers=%d\n", g_settings.showLineNumbers ? 1 : 0);
+    fwprintf(f, L"showStatusBar=%d\n", g_settings.showStatusBar ? 1 : 0);
+    fwprintf(f, L"wrapLines=%d\n", g_settings.wrapLines ? 1 : 0);
+    fwprintf(f, L"autoSave=%d\n", g_settings.autoSave ? 1 : 0);
+    fwprintf(f, L"tabWidth=%d\n", g_settings.tabWidth);
+    fclose(f);
+}
+
+void LoadSettings() {
+    std::wstring path = ConfigPath();
+    FILE* f = _wfopen(path.c_str(), L"r, ccs=UTF-8");
+    if (!f) return;
+    wchar_t line[256];
+    while (fgetws(line, 256, f)) {
+        std::wstring l(line);
+        size_t eq = l.find(L'=');
+        if (eq == std::wstring::npos) continue;
+        std::wstring k = l.substr(0, eq);
+        int v = _wtoi(l.substr(eq+1).c_str());
+        if (k == L"lang") g_settings.lang = v;
+        else if (k == L"fontSize") g_settings.fontSize = v;
+        else if (k == L"showLineNumbers") g_settings.showLineNumbers = (v == 1);
+        else if (k == L"showStatusBar") g_settings.showStatusBar = (v == 1);
+        else if (k == L"wrapLines") g_settings.wrapLines = (v == 1);
+        else if (k == L"autoSave") g_settings.autoSave = (v == 1);
+        else if (k == L"tabWidth") g_settings.tabWidth = v;
+    }
+    fclose(f);
+}
 
 const wchar_t* KEYWORDS[] = {
     L"let", L"const", L"fn", L"if", L"else", L"elif", L"while", L"for",
@@ -286,6 +356,386 @@ std::wstring FindChpp() {
     std::wstring cand = dir + L"\\chpp.exe";
     if (GetFileAttributesW(cand.c_str()) != INVALID_FILE_ATTRIBUTES) return cand;
     return L"chpp.exe";
+}
+
+// ══════════════════════════════════════════
+//  自更新
+// ══════════════════════════════════════════
+
+#define STUDIO_VERSION      L"1.0.0"
+#define REPO_OWNER          L"polear234"
+#define REPO_NAME           L"chronospp-studio"
+#define UPDATE_API_URL      L"https://api.github.com/repos/polear234/chronospp-studio/releases/latest"
+#define UPDATE_ASSET_NAME   L"ChronosppStudio.exe"
+
+// 用 WinHTTP 发 GET，返回响应正文（UTF-8 转宽字符）
+std::wstring HttpGet(const std::wstring& url, bool& ok) {
+    ok = false;
+    std::wstring result;
+
+    URL_COMPONENTS uc = {};
+    uc.dwStructSize = sizeof(uc);
+    wchar_t host[256] = L"";
+    wchar_t path[2048] = L"";
+    uc.lpszHostName = host;
+    uc.dwHostNameLength = 255;
+    uc.lpszUrlPath = path;
+    uc.dwUrlPathLength = 2047;
+
+    if (!WinHttpCrackUrl(url.c_str(), (DWORD)url.size(), 0, &uc)) return result;
+
+    HINTERNET hSession = WinHttpOpen(L"ChronosppStudio/1.0",
+        WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME,
+        WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!hSession) return result;
+
+    HINTERNET hConnect = WinHttpConnect(hSession, host, INTERNET_DEFAULT_HTTPS_PORT, 0);
+    if (!hConnect) { WinHttpCloseHandle(hSession); return result; }
+
+    HINTERNET hRequest = WinHttpOpenRequest(hConnect, L"GET", path,
+        nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
+        WINHTTP_FLAG_SECURE);
+    if (!hRequest) {
+        WinHttpCloseHandle(hConnect);
+        WinHttpCloseHandle(hSession);
+        return result;
+    }
+
+    // GitHub API 要求 User-Agent
+    WinHttpAddRequestHeaders(hRequest, L"User-Agent: ChronosppStudio",
+        (DWORD)-1, WINHTTP_ADDREQ_FLAG_ADD);
+    WinHttpAddRequestHeaders(hRequest, L"Accept: application/vnd.github+json",
+        (DWORD)-1, WINHTTP_ADDREQ_FLAG_ADD);
+
+    if (!WinHttpSendRequest(hRequest, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+                            WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
+        !WinHttpReceiveResponse(hRequest, nullptr)) {
+        WinHttpCloseHandle(hRequest);
+        WinHttpCloseHandle(hConnect);
+        WinHttpCloseHandle(hSession);
+        return result;
+    }
+
+    DWORD statusCode = 0;
+    DWORD size = sizeof(statusCode);
+    WinHttpQueryHeaders(hRequest,
+        WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+        WINHTTP_HEADER_NAME_BY_INDEX, &statusCode, &size, WINHTTP_NO_HEADER_INDEX);
+
+    if (statusCode != 200) {
+        WinHttpCloseHandle(hRequest);
+        WinHttpCloseHandle(hConnect);
+        WinHttpCloseHandle(hSession);
+        return result;
+    }
+
+    std::string body;
+    DWORD avail = 0;
+    do {
+        avail = 0;
+        if (!WinHttpQueryDataAvailable(hRequest, &avail)) break;
+        if (avail == 0) break;
+        std::string buf(avail, 0);
+        DWORD read = 0;
+        if (!WinHttpReadData(hRequest, &buf[0], avail, &read)) break;
+        body.append(buf.data(), read);
+    } while (avail > 0);
+
+    WinHttpCloseHandle(hRequest);
+    WinHttpCloseHandle(hConnect);
+    WinHttpCloseHandle(hSession);
+
+    // UTF-8 → 宽字符
+    if (!body.empty()) {
+        int wlen = MultiByteToWideChar(CP_UTF8, 0, body.c_str(), (int)body.size(), nullptr, 0);
+        result.resize(wlen);
+        MultiByteToWideChar(CP_UTF8, 0, body.c_str(), (int)body.size(), &result[0], wlen);
+        ok = true;
+    }
+    return result;
+}
+
+// 从 JSON 里抠出某个字段的字符串值（简单实现，够用）
+std::wstring JsonString(const std::wstring& json, const std::wstring& key) {
+    std::wstring pat = L"\"" + key + L"\"";
+    size_t p = json.find(pat);
+    if (p == std::wstring::npos) return L"";
+    p = json.find(L':', p);
+    if (p == std::wstring::npos) return L"";
+    p = json.find(L'"', p);
+    if (p == std::wstring::npos) return L"";
+    size_t e = p + 1;
+    while (e < json.size()) {
+        if (json[e] == L'\\') { e += 2; continue; }
+        if (json[e] == L'"') break;
+        e++;
+    }
+    return json.substr(p + 1, e - p - 1);
+}
+
+// 比较版本：返回 true 表示 remote 比 local 新
+bool IsNewer(const std::wstring& remote, const std::wstring& local) {
+    auto parse = [](const std::wstring& v) {
+        std::vector<int> out;
+        std::wstring s = v;
+        if (!s.empty() && (s[0] == L'v' || s[0] == L'V')) s = s.substr(1);
+        size_t i = 0;
+        while (i < s.size()) {
+            int n = 0;
+            bool any = false;
+            while (i < s.size() && s[i] >= L'0' && s[i] <= L'9') {
+                n = n * 10 + (s[i] - L'0');
+                i++;
+                any = true;
+            }
+            out.push_back(any ? n : 0);
+            while (i < s.size() && s[i] != L'.') i++;
+            if (i < s.size()) i++;
+        }
+        return out;
+    };
+    auto r = parse(remote), l = parse(local);
+    for (size_t i = 0; i < r.size() && i < l.size(); ++i) {
+        if (r[i] != l[i]) return r[i] > l[i];
+    }
+    return r.size() > l.size();
+}
+
+// 下载文件到指定路径
+bool DownloadFile(const std::wstring& url, const std::wstring& dest) {
+    HRESULT hr = URLDownloadToFileW(nullptr, url.c_str(), dest.c_str(), 0, nullptr);
+    return SUCCEEDED(hr);
+}
+
+// ── 设置对话框 ──────────────────────────
+// 用选项卡式对话框：编辑器 / 外观 / 语言 / 关于
+static bool g_prefResult = false;
+
+INT_PTR CALLBACK PrefDlgProc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+    case WM_INITDIALOG: {
+        // 填充当前值
+        SetDlgItemInt(hDlg, 2001, g_settings.fontSize, FALSE);
+        SetDlgItemInt(hDlg, 2002, g_settings.tabWidth, FALSE);
+        CheckDlgButton(hDlg, 2003, g_settings.wrapLines ? BST_CHECKED : BST_UNCHECKED);
+        CheckDlgButton(hDlg, 2004, g_settings.autoSave ? BST_CHECKED : BST_UNCHECKED);
+        CheckDlgButton(hDlg, 2005, g_settings.showLineNumbers ? BST_CHECKED : BST_UNCHECKED);
+        CheckDlgButton(hDlg, 2006, g_settings.showStatusBar ? BST_CHECKED : BST_UNCHECKED);
+        CheckRadioButton(hDlg, 2007, 2008, g_settings.lang == 0 ? 2007 : 2008);
+        return TRUE;
+    }
+    case WM_COMMAND: {
+        int id = LOWORD(wParam);
+        if (id == IDOK) {
+            g_settings.fontSize = GetDlgItemInt(hDlg, 2001, nullptr, FALSE);
+            g_settings.tabWidth = GetDlgItemInt(hDlg, 2002, nullptr, FALSE);
+            g_settings.wrapLines = IsDlgButtonChecked(hDlg, 2003) == BST_CHECKED;
+            g_settings.autoSave = IsDlgButtonChecked(hDlg, 2004) == BST_CHECKED;
+            g_settings.showLineNumbers = IsDlgButtonChecked(hDlg, 2005) == BST_CHECKED;
+            g_settings.showStatusBar = IsDlgButtonChecked(hDlg, 2006) == BST_CHECKED;
+            g_settings.lang = IsDlgButtonChecked(hDlg, 2007) == BST_CHECKED ? 0 : 1;
+            SaveSettings();
+            g_prefResult = true;
+            EndDialog(hDlg, IDOK);
+            return TRUE;
+        }
+        if (id == IDCANCEL) {
+            EndDialog(hDlg, IDCANCEL);
+            return TRUE;
+        }
+        return FALSE;
+    }
+    }
+    return FALSE;
+}
+
+// 用代码动态构建对话框模板（避免 .rc 文件）
+void ShowPreferences(HWND owner) {
+    // 构建内存里的 DLGTEMPLATE
+    struct DlgBuilder {
+        std::vector<BYTE> buf;
+        void align() { while (buf.size() % 4) buf.push_back(0); }
+        void word(WORD w) { buf.push_back(w & 0xFF); buf.push_back(w >> 8); }
+        void dword(DWORD d) {
+            for (int i = 0; i < 4; i++) buf.push_back((d >> (i * 8)) & 0xFF);
+        }
+        void wstr(const wchar_t* s) {
+            if (!s) { word(0); return; }
+            while (*s) { word((WORD)*s); s++; }
+            word(0);
+        }
+        void item(int id, const wchar_t* cls, const wchar_t* text,
+                  short x, short y, short cx, short cy, DWORD style) {
+            align();
+            dword(style);
+            dword(0);
+            short sx = x, sy = y, scx = cx, scy = cy;
+            buf.insert(buf.end(), (BYTE*)&sx, (BYTE*)&sx + 2);
+            buf.insert(buf.end(), (BYTE*)&sy, (BYTE*)&sy + 2);
+            buf.insert(buf.end(), (BYTE*)&scx, (BYTE*)&scx + 2);
+            buf.insert(buf.end(), (BYTE*)&scy, (BYTE*)&scy + 2);
+            word((WORD)id);
+            wstr(cls);
+            wstr(text);
+            word(0);
+        }
+    } b;
+
+    // DLGTEMPLATE 头
+    b.align();
+    DWORD style = DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_SETFONT;
+    b.dword(style);
+    b.dword(0);
+    b.word(8);      // 控件数
+    b.word(0); b.word(0); b.word(340); b.word(300);  // x y cx cy
+    b.wstr(nullptr);  // menu
+    b.wstr(nullptr);  // class
+    b.wstr(L"设置");
+    b.word(9);        // 字体大小
+    b.wstr(L"Microsoft YaHei UI");
+
+    // 控件（单位：对话框单位）
+    const DWORD WS_CHILD_VIS = WS_CHILD | WS_VISIBLE;
+    b.item(0xFFFF, L"BUTTON", L"字体", 14, 12, 300, 10, WS_CHILD_VIS | SS_LEFT);
+    b.item(2001, L"EDIT", L"15", 90, 28, 50, 14, WS_CHILD_VIS | WS_BORDER | ES_NUMBER);
+    b.item(0xFFFF, L"STATIC", L"字号", 20, 30, 60, 10, WS_CHILD_VIS | SS_LEFT);
+    b.item(2002, L"EDIT", L"4", 90, 48, 50, 14, WS_CHILD_VIS | WS_BORDER | ES_NUMBER);
+    b.item(0xFFFF, L"STATIC", L"Tab 宽度", 20, 50, 60, 10, WS_CHILD_VIS | SS_LEFT);
+    b.item(2003, L"BUTTON", L"自动换行", 20, 75, 150, 12, WS_CHILD_VIS | BS_AUTOCHECKBOX);
+    b.item(2004, L"BUTTON", L"运行前自动保存", 20, 93, 150, 12, WS_CHILD_VIS | BS_AUTOCHECKBOX);
+    b.item(2005, L"BUTTON", L"显示行号", 20, 118, 150, 12, WS_CHILD_VIS | BS_AUTOCHECKBOX);
+    b.item(2006, L"BUTTON", L"显示状态栏", 20, 136, 150, 12, WS_CHILD_VIS | BS_AUTOCHECKBOX);
+    b.item(2007, L"BUTTON", L"简体中文", 20, 161, 100, 12, WS_CHILD_VIS | BS_AUTORADIOBUTTON | WS_GROUP);
+    b.item(2008, L"BUTTON", L"English", 130, 161, 100, 12, WS_CHILD_VIS | BS_AUTORADIOBUTTON);
+    b.item(IDOK, L"BUTTON", L"确定", 180, 270, 70, 20, WS_CHILD_VIS | BS_DEFPUSHBUTTON | WS_TABSTOP);
+    b.item(IDCANCEL, L"BUTTON", L"取消", 256, 270, 70, 20, WS_CHILD_VIS | WS_TABSTOP);
+
+    // 修正控件数
+    *(WORD*)(&b.buf[8]) = 14;
+
+    g_prefResult = false;
+    DialogBoxIndirectParamW(g_hInst, (LPDLGTEMPLATE)&b.buf[0], owner,
+                            PrefDlgProc, 0);
+
+    if (g_prefResult) {
+        // 应用字体
+        if (g_hFontMono) DeleteObject(g_hFontMono);
+        g_hFontMono = CreateFontW(-g_settings.fontSize, 0, 0, 0, FW_NORMAL, 0, 0, 0,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY, FIXED_PITCH | FF_MODERN, L"Consolas");
+        SendMessageW(g_hEdit, WM_SETFONT, (WPARAM)g_hFontMono, TRUE);
+        SendMessageW(g_hOutput, WM_SETFONT, (WPARAM)g_hFontMono, TRUE);
+        InvalidateRect(owner, nullptr, TRUE);
+    }
+}
+
+// 检查更新（异步友好版：同步执行，但显示进度）
+void DoCheckUpdate() {
+    AppendOutput(L"");
+    AppendOutput(L"> 检查更新…");
+
+    bool ok = false;
+    std::wstring json = HttpGet(UPDATE_API_URL, ok);
+    if (!ok || json.empty()) {
+        AppendOutput(L"[错误] 无法连接 GitHub，检查网络");
+        MessageBoxW(g_hMain,
+            L"无法连接 GitHub。\n\n请检查网络，或手动访问：\n"
+            L"https://github.com/polear234/chronospp-studio/releases",
+            L"检查更新", MB_ICONWARNING);
+        return;
+    }
+
+    std::wstring tag = JsonString(json, L"tag_name");
+    if (tag.empty()) {
+        AppendOutput(L"[错误] 无法解析版本信息");
+        return;
+    }
+
+    std::wstring current = STUDIO_VERSION;
+    AppendOutput(L"  当前版本: " + current);
+    AppendOutput(L"  最新版本: " + tag);
+
+    if (!IsNewer(tag, current)) {
+        AppendOutput(L"  已是最新版本");
+        MessageBoxW(g_hMain, L"当前已是最新版本。", L"检查更新", MB_ICONINFORMATION);
+        return;
+    }
+
+    // 有新版本
+    std::wstring msg = L"发现新版本 " + tag + L"\n\n当前版本: " + current +
+                       L"\n\n是否现在下载并安装？";
+    int r = MessageBoxW(g_hMain, msg.c_str(), L"发现更新",
+                        MB_ICONQUESTION | MB_YESNO);
+    if (r != IDYES) return;
+
+    // 找下载链接
+    std::wstring downloadUrl;
+    size_t pos = 0;
+    while ((pos = json.find(L"browser_download_url", pos)) != std::wstring::npos) {
+        std::wstring u = JsonString(json.substr(pos - 2), L"browser_download_url");
+        if (u.find(UPDATE_ASSET_NAME) != std::wstring::npos) {
+            downloadUrl = u;
+            break;
+        }
+        pos += 20;
+    }
+
+    if (downloadUrl.empty()) {
+        AppendOutput(L"[错误] 找不到下载链接，请手动下载");
+        MessageBoxW(g_hMain,
+            L"找不到下载链接。\n\n请手动访问：\n"
+            L"https://github.com/polear234/chronospp-studio/releases",
+            L"检查更新", MB_ICONWARNING);
+        return;
+    }
+
+    // 下载到临时目录
+    wchar_t tmpDir[MAX_PATH];
+    GetTempPathW(MAX_PATH, tmpDir);
+    std::wstring tmpFile = std::wstring(tmpDir) + L"ChronosppStudio-new.exe";
+
+    AppendOutput(L"  正在下载…");
+    if (!DownloadFile(downloadUrl, tmpFile)) {
+        AppendOutput(L"[错误] 下载失败");
+        MessageBoxW(g_hMain, L"下载失败，请检查网络。", L"更新", MB_ICONERROR);
+        return;
+    }
+
+    AppendOutput(L"  下载完成，准备替换…");
+
+    // 拿到自己的路径
+    wchar_t self[MAX_PATH];
+    GetModuleFileNameW(nullptr, self, MAX_PATH);
+
+    // 生成更新脚本：等本进程退出后替换，然后重启
+    std::wstring batPath = std::wstring(tmpDir) + L"chronospp-update.bat";
+    FILE* f = _wfopen(batPath.c_str(), L"w, ccs=UTF-8");
+    if (!f) {
+        AppendOutput(L"[错误] 无法创建更新脚本");
+        return;
+    }
+    fwprintf(f,
+        L"@echo off\r\n"
+        L"chcp 65001 >nul\r\n"
+        L"echo 正在更新 Chronospp Studio...\r\n"
+        L"timeout /t 2 /nobreak >nul\r\n"
+        L":retry\r\n"
+        L"move /y \"%ls\" \"%ls\" >nul 2>&1\r\n"
+        L"if errorlevel 1 (\r\n"
+        L"  timeout /t 1 /nobreak >nul\r\n"
+        L"  goto retry\r\n"
+        L")\r\n"
+        L"echo 更新完成，正在启动...\r\n"
+        L"start \"\" \"%ls\"\r\n"
+        L"del \"%%~f0\"\r\n",
+        tmpFile.c_str(), self, self);
+    fclose(f);
+
+    AppendOutput(L"  即将重启完成更新…");
+
+    // 启动脚本并退出
+    ShellExecuteW(nullptr, L"open", batPath.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    PostMessageW(g_hMain, WM_CLOSE, 0, 0);
 }
 
 void RunCapture(const std::wstring& cmdline) {
@@ -543,6 +993,21 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             g_dirty = false;
             UpdateTitle();
             return 0;
+        case 1008:
+            DoCheckUpdate();
+            return 0;
+        case 1010:
+            ShowPreferences(hWnd);
+            return 0;
+        case 1009:
+            MessageBoxW(hWnd,
+                L"Chronospp Studio 1.0.0\n\n"
+                L"Chronospp 语言的轻量编辑器\n"
+                L"纯 Win32 API 实现，无外部依赖\n\n"
+                L"https://github.com/polear234/chronospp-studio\n\n"
+                L"MIT License",
+                L"关于", MB_ICONINFORMATION);
+            return 0;
         }
         return 0;
     }
@@ -555,6 +1020,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             case 'B': SendMessageW(hWnd, WM_COMMAND, 1002, 0); return 0;
             case 'O': SendMessageW(hWnd, WM_COMMAND, 1003, 0); return 0;
             case 'N': SendMessageW(hWnd, WM_COMMAND, 1007, 0); return 0;
+            case VK_OEM_COMMA: SendMessageW(hWnd, WM_COMMAND, 1010, 0); return 0;
             }
         }
         break;
@@ -583,6 +1049,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
     wc.hIcon = LoadIcon(nullptr, IDI_APPLICATION);
     RegisterClassExW(&wc);
 
+    LoadSettings();
+
     g_hMain = CreateWindowExW(0, L"ChronosppStudio", L"Chronospp Studio",
         WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 1000, 700,
         nullptr, nullptr, hInst, nullptr);
@@ -599,6 +1067,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
     AppendMenuW(hFile, MF_STRING, 1002, L"编译(&B)\tCtrl+B");
     AppendMenuW(hFile, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(hFile, MF_STRING, 1006, L"清空输出");
+    AppendMenuW(hFile, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(hFile, MF_STRING, 1008, L"检查更新(&U)…");
+    AppendMenuW(hFile, MF_STRING, 1010, L"首选项(&P)…\tCtrl+,");
+    AppendMenuW(hFile, MF_STRING, 1009, L"关于(&A)…");
     AppendMenuW(hMenu, MF_POPUP, (UINT_PTR)hFile, L"文件(&F)");
     SetMenu(g_hMain, hMenu);
 

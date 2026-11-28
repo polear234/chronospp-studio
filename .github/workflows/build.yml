@@ -64,9 +64,34 @@ jobs:
             dist/*.zip
           retention-days: 30
 
+  # ── Linux 构建 ────────────────────────────
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 装 GTK3
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-3-dev
+
+      - name: 编译 Linux 版
+        run: |
+          mkdir -p dist
+          g++ -O2 src/studio_gtk.cpp -o dist/ChronosppStudio-linux \
+            $(pkg-config --cflags --libs gtk+-3.0)
+          strip dist/ChronosppStudio-linux
+          ls -lh dist/ChronosppStudio-linux
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: studio-linux
+          path: dist/ChronosppStudio-linux
+          retention-days: 30
+
   # ── 发布 ──────────────────────────────────
   release:
-    needs: [ windows ]
+    needs: [ windows, linux ]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
@@ -77,7 +102,7 @@ jobs:
       - name: 整理产物
         run: |
           mkdir -p out
-          find artifacts -type f \( -name "*.exe" -o -name "*.zip" \) -exec cp {} out/ \;
+          find artifacts -type f \( -name "*.exe" -o -name "*.zip" -o -name "ChronosppStudio-linux" \) -exec cp {} out/ \;
           ls -lh out/
 
       - uses: softprops/action-gh-release@v2
