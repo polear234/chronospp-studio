@@ -2,7 +2,7 @@
 
 Chronospp 语言的轻量编辑器。**Windows 版纯 Win32，Linux 版纯 GTK3**，没有 Qt、没有 .NET、没有 Electron。
 
-![版本](https://img.shields.io/badge/版本-1.2.1-007acc)
+![版本](https://img.shields.io/badge/版本-1.3.0-007acc)
 ![平台](https://img.shields.io/badge/平台-Windows%20%7C%20Linux-blue)
 ![许可](https://img.shields.io/badge/许可-MIT-green)
 
@@ -32,6 +32,13 @@ Chronospp 语言的轻量编辑器。**Windows 版纯 Win32，Linux 版纯 GTK3*
 - **行号 + 当前行高亮**
 - **F5 运行** — 输出显示在底部面板，不弹黑框
 - **Ctrl+B 编译** — 生成独立可执行文件
+- **多标签编辑** — 同时打开多个文件，标签上有未保存标记
+- **文件树** — 侧栏自动扫描当前目录，点击即打开
+- **查找替换** — Ctrl+F，支持全部替换
+- **错误定位** — 输出里的 `line N` 可点击跳转，另有「问题列表」面板
+- **括号匹配** — 光标在括号旁时高亮配对的那个
+- **自动缩进 / 自动配对** — 回车保持缩进，输入括号自动补闭合
+- **自动补全** — Ctrl+Space，从当前文档收集标识符
 - **内置设置** — 字号、Tab 宽度、自动换行、自动保存、行号、状态栏、中英文切换
 - **检查更新** — 直接查 GitHub Releases
 - **零运行时依赖** — Windows 静态链接，单个 exe 直接跑；Linux 只依赖系统自带的 GTK3
@@ -42,14 +49,14 @@ Chronospp 语言的轻量编辑器。**Windows 版纯 Win32，Linux 版纯 GTK3*
 
 | 方式 | 文件 | 说明 |
 |------|------|------|
-| **安装包** | `ChronosppStudio-1.2.1-windows-amd64.msi` | 双击走向导，建桌面和开始菜单快捷方式，可勾选加入 PATH |
+| **安装包** | `ChronosppStudio-1.3.0-windows-amd64.msi` | 双击走向导，建桌面和开始菜单快捷方式，可勾选加入 PATH |
 | **便携版** | `ChronosppStudio.exe` | 单文件，放哪都能跑 |
 | **压缩包** | `ChronosppStudio-windows.zip` | exe + 说明 + 示例 |
 
 ### Linux
 
 ```bash
-sudo dpkg -i chronospp-studio_1.2.1_amd64.deb
+sudo dpkg -i chronospp-studio_1.3.0_amd64.deb
 ```
 
 装完在应用菜单里找「Chronospp Studio」，或直接运行 `chronospp-studio`。
@@ -89,6 +96,8 @@ main()
 | `Ctrl+O` | 打开 |
 | `Ctrl+S` | 保存 |
 | `Ctrl+,` | 首选项 |
+| `Ctrl+F` | 查找 / 替换 |
+| `Ctrl+Space` | 自动补全 |
 
 菜单里的其它功能（另存为、清空输出、缩放、撤销重做等）直接用鼠标点，没有绑快捷键。
 
@@ -98,7 +107,7 @@ main()
 
 - **文件** — 新建、打开、保存、另存为、运行、编译、清空输出、检查更新、首选项、关于
 - **编辑** — 撤销、重做、剪切、复制、粘贴、全选
-- **查看** — 显示侧栏、显示输出面板、清空输出、放大、缩小、重置缩放
+- **查看** — 显示侧栏、显示输出面板、问题列表、清空输出、放大、缩小、重置缩放
 - **设置** — 首选项、快捷键说明、关于
 
 ## 配置文件
@@ -159,22 +168,21 @@ brew install mingw-w64        # macOS
 
 ```bash
 # Linux deb（本地也能跑）
-./packaging/deb/build-deb.sh dist/ChronosppStudio-linux-amd64 1.2.1 amd64 dist
+./packaging/deb/build-deb.sh dist/ChronosppStudio-linux-amd64 1.3.0 amd64 dist
 
 # Windows msi（需要 WiX v3，在 Windows 上执行）
-candle.exe -dsource=ChronosppStudio.exe -dversion=1.2.1 -darch=amd64 \
+candle.exe -dsource=ChronosppStudio.exe -dversion=1.3.0 -darch=amd64 \
            -dlicense=LICENSE.rtf -dicon=studio.ico \
            -out obj\studio.wixobj packaging/msi/chronospp-studio.wxs
-light.exe -ext WixUIExtension -out ChronosppStudio-1.2.1-windows-amd64.msi \
+light.exe -ext WixUIExtension -out ChronosppStudio-1.3.0-windows-amd64.msi \
           obj\studio.wixobj
 ```
 
 ## 已知限制
 
-- **一次编辑一个文件** — 标签栏只显示当前文件，没有真正的多标签
 - **没有调试器** — 没有断点、单步、变量监视
-- **没有自动补全** — 没有 LSP，没有函数跳转
-- **没有项目管理** — 左侧只是当前文件的列表，不是目录树
+- **补全基于文本** — 从当前文档收集标识符，不是语义分析，没有函数签名提示
+- **文件树只显示源码** — 只列 `.chpp`/`.chr`/`.px`，不显示其它类型文件
 - **中文等宽** — 依赖系统字体，中文注释能显示但宽度对齐不如纯英文
 
 ## 为什么不叫 IDE

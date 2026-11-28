@@ -17,6 +17,7 @@
 #define WIN32_LEAN_AND_MEAN
 
 #include <windows.h>
+#include <windowsx.h>
 #include <winhttp.h>
 #include <urlmon.h>
 #include <shellapi.h>
@@ -29,6 +30,7 @@
 #include <sstream>
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 
 #pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "shlwapi.lib")
@@ -53,6 +55,8 @@
 #define CLR_TYPE        RGB(78, 201, 176)
 
 #define GUTTER_W        56
+#define SIDEBAR_W       180
+#define TABBAR_H        28
 #define TOOLBAR_H       36
 #define STATUS_H        22
 #define OUTPUT_H        160
@@ -67,6 +71,35 @@ HFONT g_hFontMono;
 HFONT g_hFontUI;
 std::wstring g_filePath;
 bool g_dirty = false;
+
+// ── 多标签文档模型 ───────────────────────
+struct DocW {
+    std::wstring path;
+    bool dirty = false;
+    int cursor = 0;
+    std::wstring name() const {
+        if (path.empty()) return L"untitled";
+        size_t p = path.find_last_of(L'\\');
+        return (p == std::wstring::npos) ? path : path.substr(p + 1);
+    }
+};
+std::vector<DocW*> g_docs;
+int g_activeDoc = -1;
+
+DocW* ActiveDoc() {
+    if (g_activeDoc < 0 || g_activeDoc >= (int)g_docs.size()) return nullptr;
+    return g_docs[g_activeDoc];
+}
+
+// 标签栏 / 文件树 / 查找框
+HWND g_hTabBar;       // 自绘标签栏区域（用窗口接收点击）
+HWND g_hSidebar;      // 文件树区域
+HWND g_hFindBox;      // 查找框
+std::wstring g_rootDir;
+std::wstring g_lastFind, g_lastReplace;
+
+// 错误行号
+std::vector<int> g_errorLines;
 
 // ── 设置 ────────────────────────────────
 struct Settings {
@@ -362,7 +395,7 @@ std::wstring FindChpp() {
 //  自更新
 // ══════════════════════════════════════════
 
-#define STUDIO_VERSION      L"1.2.1"
+#define STUDIO_VERSION      L"1.3.0"
 #define REPO_OWNER          L"polear234"
 #define REPO_NAME           L"chronospp-studio"
 #define UPDATE_API_URL      L"https://api.github.com/repos/polear234/chronospp-studio/releases/latest"
@@ -823,6 +856,498 @@ void DoBuild() {
     AppendOutput(L"产物: " + exePath);
 }
 
+// ── 简易输入对话框 ──
+struct InputBoxCtx {
+    std::wstring title, prompt;
+    wchar_t* out;
+    int cap;
+    bool ok = false;
+    HWND edit;
+};
+
+LRESULT CALLBACK InputBoxProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    InputBoxCtx* ctx = (InputBoxCtx*)GetWindowLongPtrW(hWnd, GWLP_USERDATA);
+    switch (msg) {
+    case WM_CREATE: {
+        CREATESTRUCTW* cs = (CREATESTRUCTW*)lParam;
+        ctx = (InputBoxCtx*)cs->lpCreateParams;
+        SetWindowLongPtrW(hWnd, GWLP_USERDATA, (LONG_PTR)ctx);
+
+        CreateWindowExW(0, L"STATIC", ctx->prompt.c_str(),
+            WS_CHILD | WS_VISIBLE, 12, 12, 320, 20, hWnd, nullptr, g_hInst, nullptr);
+        ctx->edit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", ctx->out,
+            WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 12, 36, 320, 24,
+            hWnd, (HMENU)1, g_hInst, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"确定",
+            WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON, 180, 70, 72, 26,
+            hWnd, (HMENU)IDOK, g_hInst, nullptr);
+        CreateWindowExW(0, L"BUTTON", L"取消",
+            WS_CHILD | WS_VISIBLE, 260, 70, 72, 26,
+            hWnd, (HMENU)IDCANCEL, g_hInst, nullptr);
+
+        HFONT f = CreateFontW(-14, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
+            0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+        EnumChildWindows(hWnd, [](HWND c, LPARAM p) -> BOOL {
+            SendMessageW(c, WM_SETFONT, (WPARAM)p, TRUE); return TRUE;
+        }, (LPARAM)f);
+
+        SetFocus(ctx->edit);
+        return 0;
+    }
+    case WM_COMMAND:
+        if (LOWORD(wParam) == IDOK) {
+            GetWindowTextW(ctx->edit, ctx->out, ctx->cap);
+            ctx->ok = true;
+            DestroyWindow(hWnd);
+        } else if (LOWORD(wParam) == IDCANCEL) {
+            DestroyWindow(hWnd);
+        }
+        return 0;
+    case WM_CLOSE:
+        DestroyWindow(hWnd);
+        return 0;
+    case WM_DESTROY:
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcW(hWnd, msg, wParam, lParam);
+}
+
+bool InputBoxW(HWND parent, const wchar_t* title, const wchar_t* prompt,
+               wchar_t* out, int cap) {
+    static bool registered = false;
+    if (!registered) {
+        WNDCLASSW wc = {};
+        wc.lpfnWndProc = InputBoxProc;
+        wc.hInstance = g_hInst;
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+        wc.lpszClassName = L"ChronosInputBox";
+        RegisterClassW(&wc);
+        registered = true;
+    }
+
+    InputBoxCtx ctx;
+    ctx.title = title;
+    ctx.prompt = prompt;
+    ctx.out = out;
+    ctx.cap = cap;
+
+    RECT pr;
+    GetWindowRect(parent, &pr);
+    int w = 360, h = 130;
+    int x = pr.left + (pr.right - pr.left - w) / 2;
+    int y = pr.top + (pr.bottom - pr.top - h) / 2;
+
+    HWND dlg = CreateWindowExW(WS_EX_DLGMODALFRAME, L"ChronosInputBox", title,
+        WS_POPUP | WS_CAPTION | WS_SYSMENU,
+        x, y, w, h, parent, nullptr, g_hInst, &ctx);
+
+    ShowWindow(dlg, SW_SHOW);
+    EnableWindow(parent, FALSE);
+
+    MSG msg;
+    while (GetMessageW(&msg, nullptr, 0, 0)) {
+        if (msg.message == WM_QUIT) break;
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    EnableWindow(parent, TRUE);
+    SetForegroundWindow(parent);
+    return ctx.ok;
+}
+
+// ══════════════════════════════════════════
+//  新增功能（多标签 / 文件树 / 查找 / 错误定位）
+// ══════════════════════════════════════════
+
+// ── 多标签 ──
+void SyncToDoc() {
+    DocW* d = ActiveDoc();
+    if (d) { d->path = g_filePath; d->dirty = g_dirty; }
+}
+void SyncFromDoc() {
+    DocW* d = ActiveDoc();
+    if (!d) { g_filePath.clear(); g_dirty = false; return; }
+    g_filePath = d->path;
+    g_dirty = d->dirty;
+}
+
+void SwitchToDoc(int idx);
+
+void NewDocW(const std::wstring& path, const std::wstring& content) {
+    DocW* d = new DocW();
+    d->path = path;
+    d->dirty = false;
+    g_docs.push_back(d);
+    SwitchToDoc((int)g_docs.size() - 1);
+    SetEditText(content);
+    d->dirty = false;
+    g_dirty = false;
+    SyncToDoc();
+}
+
+void SwitchToDoc(int idx) {
+    if (idx < 0 || idx >= (int)g_docs.size()) return;
+
+    DocW* cur = ActiveDoc();
+    if (cur) {
+        cur->cursor = (int)SendMessageW(g_hEdit, EM_GETSEL, 0, 0) & 0xFFFF;
+        SyncToDoc();
+    }
+
+    g_activeDoc = idx;
+    DocW* d = g_docs[idx];
+    g_filePath = d->path;
+    g_dirty = d->dirty;
+
+    SetEditText(L"");
+    if (!d->path.empty()) {
+        std::ifstream f(d->path.c_str(), std::ios::binary);
+        if (f) {
+            std::string raw((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+            if (raw.size() >= 3 && (unsigned char)raw[0]==0xEF && (unsigned char)raw[1]==0xBB && (unsigned char)raw[2]==0xBF)
+                raw = raw.substr(3);
+            int wlen = MultiByteToWideChar(CP_UTF8, 0, raw.c_str(), (int)raw.size(), nullptr, 0);
+            std::wstring w(wlen, L'\0');
+            MultiByteToWideChar(CP_UTF8, 0, raw.c_str(), (int)raw.size(), &w[0], wlen);
+            SetEditText(w);
+        }
+    }
+    SendMessageW(g_hEdit, EM_SETSEL, d->cursor, d->cursor);
+
+    g_dirty = false;
+    SyncToDoc();
+    UpdateTitle();
+    InvalidateRect(g_hMain, nullptr, TRUE);
+}
+
+void CloseDocW(int idx) {
+    if (idx < 0 || idx >= (int)g_docs.size()) return;
+    if (g_docs.size() == 1) {
+        DocW* d = g_docs[0];
+        d->path.clear(); d->dirty = false; d->cursor = 0;
+        SetEditText(L"");
+        SwitchToDoc(0);
+        return;
+    }
+    DocW* d = g_docs[idx];
+    g_docs.erase(g_docs.begin() + idx);
+    if (g_activeDoc >= (int)g_docs.size()) g_activeDoc = (int)g_docs.size() - 1;
+    else if (idx < g_activeDoc) g_activeDoc--;
+    delete d;
+    SwitchToDoc(g_activeDoc);
+}
+
+// ── 文件树 ──
+bool IsSourceExtW(const std::wstring& n) {
+    size_t d = n.find_last_of(L'.');
+    if (d == std::wstring::npos) return false;
+    std::wstring e = n.substr(d + 1);
+    return e == L"chpp" || e == L"chr" || e == L"px";
+}
+
+struct FileRow {
+    std::wstring name;
+    std::wstring fullPath;
+    bool isDir;
+    int depth;
+};
+std::vector<FileRow> g_fileRows;
+
+void ScanDirW(const std::wstring& dir, int depth) {
+    if (depth > 5) return;
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW((dir + L"\\*").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+
+    std::vector<FileRow> dirs, files;
+    do {
+        std::wstring n = fd.cFileName;
+        if (n == L"." || n == L"..") continue;
+        if (n[0] == L'.') continue;
+        if (n == L"node_modules" || n == L"dist" || n == L"build") continue;
+
+        FileRow r;
+        r.name = n;
+        r.fullPath = dir + L"\\" + n;
+        r.isDir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        r.depth = depth;
+
+        if (r.isDir) dirs.push_back(r);
+        else if (IsSourceExtW(n)) files.push_back(r);
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+
+    for (auto& d : dirs) { g_fileRows.push_back(d); ScanDirW(d.fullPath, depth + 1); }
+    for (auto& f : files) g_fileRows.push_back(f);
+}
+
+void RebuildFileTree() {
+    g_fileRows.clear();
+    if (!g_filePath.empty()) {
+        size_t p = g_filePath.find_last_of(L'\\');
+        if (p != std::wstring::npos) g_rootDir = g_filePath.substr(0, p);
+    }
+    if (g_rootDir.empty()) {
+        wchar_t cwd[MAX_PATH];
+        if (GetCurrentDirectoryW(MAX_PATH, cwd)) g_rootDir = cwd;
+    }
+    ScanDirW(g_rootDir, 0);
+}
+
+void OpenPathW(const std::wstring& path) {
+    for (int i = 0; i < (int)g_docs.size(); ++i) {
+        if (g_docs[i]->path == path) { SwitchToDoc(i); return; }
+    }
+    NewDocW(path, L"");
+}
+
+// ── 查找 / 替换 ──
+bool FindNextW(const std::wstring& needle, bool forward, bool fromCursor) {
+    if (needle.empty()) return false;
+
+    int selStart = 0, selEnd = 0;
+    SendMessageW(g_hEdit, EM_GETSEL, (WPARAM)&selStart, (LPARAM)&selEnd);
+    std::wstring text = GetEditText();
+
+    int pos = -1;
+    if (forward) {
+        size_t start = fromCursor ? selEnd : 0;
+        pos = (int)text.find(needle, start);
+        if (pos == (int)std::wstring::npos && fromCursor) pos = (int)text.find(needle, 0);
+    } else {
+        size_t start = fromCursor ? selStart : text.size();
+        pos = (int)text.rfind(needle, start);
+        if (pos == (int)std::wstring::npos && fromCursor) pos = (int)text.rfind(needle, text.size());
+    }
+    if (pos < 0 || pos == (int)std::wstring::npos) return false;
+
+    SendMessageW(g_hEdit, EM_SETSEL, pos, pos + (int)needle.size());
+    SendMessageW(g_hEdit, EM_SCROLLCARET, 0, 0);
+    SetFocus(g_hEdit);
+    return true;
+}
+
+int ReplaceAllW(const std::wstring& needle, const std::wstring& repl) {
+    if (needle.empty()) return 0;
+    std::wstring text = GetEditText();
+    int count = 0;
+    size_t pos = 0;
+    while ((pos = text.find(needle, pos)) != std::wstring::npos) {
+        text.replace(pos, needle.size(), repl);
+        pos += repl.size();
+        ++count;
+    }
+    if (count > 0) {
+        SetEditText(text);
+        g_dirty = true;
+        SyncToDoc();
+        UpdateTitle();
+    }
+    return count;
+}
+
+// ── 错误定位 ──
+int ExtractLineNoW(const std::wstring& line) {
+    size_t p = line.find(L"line ");
+    if (p != std::wstring::npos) {
+        size_t i = p + 5;
+        int n = 0; bool got = false;
+        while (i < line.size() && line[i] >= L'0' && line[i] <= L'9') {
+            n = n * 10 + (line[i] - L'0'); ++i; got = true;
+        }
+        if (got && n > 0) return n;
+    }
+    size_t c = line.find(L':');
+    if (c != std::wstring::npos && c > 0 && c <= 6) {
+        bool allDigit = true;
+        for (size_t i = 0; i < c; ++i)
+            if (line[i] < L'0' || line[i] > L'9') { allDigit = false; break; }
+        if (allDigit) {
+            int n = _wtoi(line.substr(0, c).c_str());
+            if (n > 0) return n;
+        }
+    }
+    return 0;
+}
+
+void GotoLineW(int lineNo) {
+    if (lineNo <= 0) return;
+    int idx = (int)SendMessageW(g_hEdit, EM_LINEINDEX, lineNo - 1, 0);
+    if (idx < 0) idx = 0;
+    int len = (int)SendMessageW(g_hEdit, EM_LINELENGTH, idx, 0);
+    SendMessageW(g_hEdit, EM_SETSEL, idx, idx + len);
+    SendMessageW(g_hEdit, EM_SCROLLCARET, 0, 0);
+    SetFocus(g_hEdit);
+}
+
+// ── 自动缩进 / 括号配对（Win32）──
+// 取当前行光标前的空白
+std::wstring CurrentIndent() {
+    int start = 0, end = 0;
+    SendMessageW(g_hEdit, EM_GETSEL, (WPARAM)&start, (LPARAM)&end);
+    int lineIdx = (int)SendMessageW(g_hEdit, EM_LINEINDEX, -1, 0);
+    if (lineIdx < 0) lineIdx = 0;
+
+    int len = start - lineIdx;
+    if (len <= 0) return L"";
+    std::wstring buf(len + 1, L'\0');
+    SendMessageW(g_hEdit, EM_GETLINE, (WPARAM)(start > 0 ? 0 : 0), 0); // 不用
+    // 直接取文本
+    std::wstring all = GetEditText();
+    std::wstring indent;
+    for (int i = lineIdx; i < start && i < (int)all.size(); ++i) {
+        if (all[i] == L' ' || all[i] == L'\t') indent += all[i];
+        else break;
+    }
+    return indent;
+}
+
+// 光标前一个字符
+wchar_t CharBeforeCursor() {
+    int start = 0, end = 0;
+    SendMessageW(g_hEdit, EM_GETSEL, (WPARAM)&start, (LPARAM)&end);
+    if (start <= 0) return 0;
+    std::wstring all = GetEditText();
+    if (start - 1 < (int)all.size()) return all[start - 1];
+    return 0;
+}
+
+// 自动缩进：Enter 后保持缩进，{ 后多加一级
+bool HandleAutoIndentW() {
+    std::wstring indent = CurrentIndent();
+    wchar_t prev = CharBeforeCursor();
+
+    bool extra = (prev == L'{' || prev == L'(' || prev == L'[');
+    std::wstring add = L"\r\n" + indent;
+    if (extra) add += std::wstring(g_settings.tabWidth, L' ');
+
+    SendMessageW(g_hEdit, EM_REPLACESEL, TRUE, (LPARAM)add.c_str());
+    return true;
+}
+
+// 自动配对：输入 ( [ { " ' 时补上闭合
+bool HandleAutoPairW(wchar_t ch) {
+    wchar_t close = 0;
+    if (ch == L'(') close = L')';
+    else if (ch == L'[') close = L']';
+    else if (ch == L'{') close = L'}';
+    else if (ch == L'"') close = L'"';
+    else if (ch == L'\'') close = L'\'';
+    else return false;
+
+    // 有选中就包裹
+    int selStart = 0, selEnd = 0;
+    SendMessageW(g_hEdit, EM_GETSEL, (WPARAM)&selStart, (LPARAM)&selEnd);
+    if (selEnd > selStart) {
+        std::wstring all = GetEditText();
+        std::wstring sel = all.substr(selStart, selEnd - selStart);
+        std::wstring wrapped = std::wstring(1, ch) + sel + std::wstring(1, close);
+        SendMessageW(g_hEdit, EM_REPLACESEL, TRUE, (LPARAM)wrapped.c_str());
+        return true;
+    }
+
+    std::wstring pair = std::wstring(1, ch) + std::wstring(1, close);
+    SendMessageW(g_hEdit, EM_REPLACESEL, TRUE, (LPARAM)pair.c_str());
+
+    // 光标退回中间
+    int start = 0, end = 0;
+    SendMessageW(g_hEdit, EM_GETSEL, (WPARAM)&start, (LPARAM)&end);
+    SendMessageW(g_hEdit, EM_SETSEL, start - 1, start - 1);
+    return true;
+}
+
+// ── 自动补全（Win32）──
+std::wstring WordBeforeCursorW() {
+    int start = 0, end = 0;
+    SendMessageW(g_hEdit, EM_GETSEL, (WPARAM)&start, (LPARAM)&end);
+    std::wstring all = GetEditText();
+    std::wstring w;
+    int i = start - 1;
+    while (i >= 0 && i < (int)all.size()) {
+        wchar_t c = all[i];
+        if (iswalnum(c) || c == L'_') { w = std::wstring(1, c) + w; --i; }
+        else break;
+    }
+    return w;
+}
+
+void TriggerCompletionW() {
+    std::wstring typed = WordBeforeCursorW();
+    if (typed.empty()) return;
+
+    std::wstring all = GetEditText();
+    std::vector<std::wstring> cands;
+    std::wstring cur;
+    for (size_t i = 0; i <= all.size(); ++i) {
+        wchar_t c = (i < all.size()) ? all[i] : L' ';
+        if (iswalnum(c) || c == L'_') cur += c;
+        else {
+            if (cur.size() >= 2 && cur.size() > typed.size() &&
+                cur.compare(0, typed.size(), typed) == 0) {
+                if (std::find(cands.begin(), cands.end(), cur) == cands.end())
+                    cands.push_back(cur);
+            }
+            cur.clear();
+        }
+        if (cands.size() >= 10) break;
+    }
+
+    if (cands.empty()) return;
+    if (cands.size() == 1) {
+        std::wstring rest = cands[0].substr(typed.size());
+        SendMessageW(g_hEdit, EM_REPLACESEL, TRUE, (LPARAM)rest.c_str());
+        return;
+    }
+
+    // 多个候选：弹菜单
+    HMENU m = CreatePopupMenu();
+    for (size_t i = 0; i < cands.size(); ++i)
+        AppendMenuW(m, MF_STRING, 2000 + i, cands[i].c_str());
+
+    POINT pt;
+    GetCaretPos(&pt);
+    ClientToScreen(g_hEdit, &pt);
+    int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_LEFTALIGN, pt.x, pt.y + 20, 0, g_hMain, nullptr);
+    DestroyMenu(m);
+
+    if (cmd >= 2000 && cmd < 2000 + (int)cands.size()) {
+        std::wstring rest = cands[cmd - 2000].substr(typed.size());
+        SendMessageW(g_hEdit, EM_REPLACESEL, TRUE, (LPARAM)rest.c_str());
+    }
+}
+
+// ── 编辑框子类化：拦截自动缩进 / 配对 / 补全 ──
+WNDPROC g_oldEditProc = nullptr;
+
+LRESULT CALLBACK EditSubclassProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (msg == WM_CHAR) {
+        wchar_t ch = (wchar_t)wParam;
+
+        // Enter → 自动缩进
+        if (ch == L'\r') {
+            HandleAutoIndentW();
+            return 0;
+        }
+        // 括号/引号 → 自动配对
+        if (ch == L'(' || ch == L'[' || ch == L'{' || ch == L'"' || ch == L'\'') {
+            if (HandleAutoPairW(ch)) return 0;
+        }
+    }
+
+    if (msg == WM_KEYDOWN) {
+        // Ctrl+Space → 补全
+        if (wParam == VK_SPACE && (GetKeyState(VK_CONTROL) & 0x8000)) {
+            TriggerCompletionW();
+            return 0;
+        }
+    }
+
+    return CallWindowProcW(g_oldEditProc, hWnd, msg, wParam, lParam);
+}
+
 // ── 窗口过程 ─────────────────────────────
 LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
@@ -842,11 +1367,19 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
         SendMessageW(g_hEdit, WM_SETFONT, (WPARAM)g_hFontMono, TRUE);
 
+        // 子类化：自动缩进 / 括号配对 / 补全
+        g_oldEditProc = (WNDPROC)SetWindowLongPtrW(g_hEdit, GWLP_WNDPROC,
+            (LONG_PTR)EditSubclassProc);
+
         g_hOutput = CreateWindowExW(0, L"EDIT", L"",
             WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_READONLY |
             ES_AUTOVSCROLL | WS_VSCROLL | WS_BORDER,
             0, 0, 100, 100, hWnd, (HMENU)2, g_hInst, nullptr);
         SendMessageW(g_hOutput, WM_SETFONT, (WPARAM)g_hFontMono, TRUE);
+
+        // 首个文档
+        NewDocW(L"", L"");
+        RebuildFileTree();
 
         UpdateTitle();
         return 0;
@@ -855,11 +1388,52 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     case WM_SIZE: {
         int w = LOWORD(lParam);
         int h = HIWORD(lParam);
-        int editH = h - TOOLBAR_H - STATUS_H - OUTPUT_H;
+        int editH = h - TOOLBAR_H - STATUS_H - OUTPUT_H - TABBAR_H;
         if (editH < 60) editH = 60;
-        MoveWindow(g_hEdit, GUTTER_W, TOOLBAR_H, w - GUTTER_W, editH, TRUE);
+        // 编辑区：侧栏 + 行号 + 标签栏之后
+        int editX = SIDEBAR_W + GUTTER_W;
+        int editY = TOOLBAR_H + TABBAR_H;
+        MoveWindow(g_hEdit, editX, editY, w - editX, editH, TRUE);
         MoveWindow(g_hOutput, 0, h - STATUS_H - OUTPUT_H, w, OUTPUT_H, TRUE);
         InvalidateRect(hWnd, nullptr, TRUE);
+        return 0;
+    }
+
+    case WM_LBUTTONDOWN: {
+        int x = GET_X_LPARAM(lParam);
+        int y = GET_Y_LPARAM(lParam);
+        RECT rc;
+        GetClientRect(hWnd, &rc);
+
+        // ── 点侧栏：打开文件 ──
+        if (x < SIDEBAR_W && y > TOOLBAR_H + 28) {
+            int idx = (y - (TOOLBAR_H + 28)) / 18;
+            if (idx >= 0 && idx < (int)g_fileRows.size()) {
+                const FileRow& r = g_fileRows[idx];
+                if (!r.isDir) OpenPathW(r.fullPath);
+            }
+            return 0;
+        }
+
+        // ── 点标签栏：切换 / 关闭 ──
+        if (y >= TOOLBAR_H && y < TOOLBAR_H + TABBAR_H && x >= SIDEBAR_W) {
+            int tx = SIDEBAR_W;
+            for (size_t i = 0; i < g_docs.size(); ++i) {
+                DocW* d = g_docs[i];
+                std::wstring label = d->name();
+                if (d->dirty) label = L"● " + label;
+                label += L"  ✕";
+                int tw = 20 + (int)label.size() * 8;
+
+                if (x >= tx && x < tx + tw) {
+                    // 右边缘 20px 是关闭按钮
+                    if (x > tx + tw - 22) CloseDocW((int)i);
+                    else SwitchToDoc((int)i);
+                    return 0;
+                }
+                tx += tw;
+            }
+        }
         return 0;
     }
 
@@ -869,6 +1443,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     case WM_PAINT: {
         PAINTSTRUCT ps;
         HDC hdc = BeginPaint(hWnd, &ps);
+        (void)hdc;
         RECT rc;
         GetClientRect(hWnd, &rc);
 
@@ -905,7 +1480,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         // 代码区
         int codeH = rc.bottom - TOOLBAR_H - STATUS_H - OUTPUT_H;
         if (codeH < 60) codeH = 60;
-        RECT codeRc = {0, TOOLBAR_H, rc.right, TOOLBAR_H + codeH};
+        RECT codeRc = {SIDEBAR_W, TOOLBAR_H + TABBAR_H, rc.right, TOOLBAR_H + codeH};
         HRGN codeClip = CreateRectRgn(codeRc.left, codeRc.top, codeRc.right, codeRc.bottom);
         SelectClipRgn(memDC, codeClip);
         HBRUSH codeBr = CreateSolidBrush(CLR_BG);
@@ -914,6 +1489,63 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         DrawHighlight(memDC, codeRc);
         SelectClipRgn(memDC, nullptr);
         DeleteObject(codeClip);
+
+        // ── 侧栏（文件树）──
+        RECT sideRc = {0, TOOLBAR_H, SIDEBAR_W, rc.bottom - STATUS_H - OUTPUT_H};
+        HBRUSH sideBr = CreateSolidBrush(RGB(37, 37, 38));
+        FillRect(memDC, &sideRc, sideBr);
+        DeleteObject(sideBr);
+
+        SelectObject(memDC, g_hFontUI);
+        SetBkMode(memDC, TRANSPARENT);
+        SetTextColor(memDC, CLR_FG_DIM);
+        RECT sideTitle = {12, TOOLBAR_H + 6, SIDEBAR_W, TOOLBAR_H + 24};
+        DrawTextW(memDC, L"资源管理器", -1, &sideTitle, DT_LEFT | DT_SINGLELINE);
+
+        int fy = TOOLBAR_H + 28;
+        for (size_t i = 0; i < g_fileRows.size() && fy < sideRc.bottom - 14; ++i) {
+            const FileRow& r = g_fileRows[i];
+            std::wstring label = (r.isDir ? L"▸ " : L"  ") + r.name;
+            SetTextColor(memDC, r.isDir ? CLR_FG_DIM : CLR_FG);
+            RECT fr = {8 + r.depth * 12, fy, SIDEBAR_W - 4, fy + 18};
+            DrawTextW(memDC, label.c_str(), -1, &fr, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+            fy += 18;
+        }
+
+        // ── 标签栏 ──
+        RECT tabRc = {SIDEBAR_W, TOOLBAR_H, rc.right, TOOLBAR_H + TABBAR_H};
+        HBRUSH tabBr = CreateSolidBrush(RGB(45, 45, 45));
+        FillRect(memDC, &tabRc, tabBr);
+        DeleteObject(tabBr);
+
+        int tx = SIDEBAR_W;
+        for (size_t i = 0; i < g_docs.size(); ++i) {
+            DocW* d = g_docs[i];
+            bool active = ((int)i == g_activeDoc);
+            std::wstring label = d->name();
+            if (d->dirty) label = L"● " + label;
+            label += L"  ✕";
+
+            // 估算宽度
+            int tw = 20 + (int)label.size() * 8;
+            RECT tr = {tx, TOOLBAR_H, tx + tw, TOOLBAR_H + TABBAR_H};
+
+            HBRUSH b = CreateSolidBrush(active ? CLR_BG : RGB(45, 45, 45));
+            FillRect(memDC, &tr, b);
+            DeleteObject(b);
+
+            if (active) {
+                RECT top = {tx, TOOLBAR_H, tx + tw, TOOLBAR_H + 2};
+                HBRUSH ac = CreateSolidBrush(CLR_STATUS);
+                FillRect(memDC, &top, ac);
+                DeleteObject(ac);
+            }
+
+            SetTextColor(memDC, active ? RGB(231, 231, 231) : CLR_FG_DIM);
+            RECT lr = {tx + 10, TOOLBAR_H + 4, tx + tw - 6, TOOLBAR_H + TABBAR_H};
+            DrawTextW(memDC, label.c_str(), -1, &lr, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+            tx += tw;
+        }
 
         // 状态栏
         RECT sb = {0, rc.bottom - STATUS_H, rc.right, rc.bottom};
@@ -956,9 +1588,8 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case 1003: {
             std::wstring path;
             if (OpenDialog(hWnd, path)) {
-                SetEditText(LoadTextFile(path));
-                g_filePath = path;
-                UpdateTitle();
+                OpenPathW(path);          // 多标签：已打开就切换
+                RebuildFileTree();
                 InvalidateRect(hWnd, nullptr, TRUE);
             }
             return 0;
@@ -969,7 +1600,9 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (SaveTextFile(path, GetEditText())) {
                 g_filePath = path;
                 g_dirty = false;
+                SyncToDoc();
                 UpdateTitle();
+                InvalidateRect(hWnd, nullptr, TRUE);
             }
             return 0;
         }
@@ -979,7 +1612,9 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 if (SaveTextFile(path, GetEditText())) {
                     g_filePath = path;
                     g_dirty = false;
+                    SyncToDoc();
                     UpdateTitle();
+                    InvalidateRect(hWnd, nullptr, TRUE);
                 }
             }
             return 0;
@@ -988,11 +1623,39 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             SetWindowTextW(g_hOutput, L"");
             return 0;
         case 1007:
-            SetEditText(L"");
-            g_filePath.clear();
-            g_dirty = false;
+            NewDocW(L"", L"");
             UpdateTitle();
+            InvalidateRect(hWnd, nullptr, TRUE);
             return 0;
+        case 1011: {
+            // 问题列表
+            if (g_errorLines.empty()) {
+                MessageBoxW(hWnd, L"没有发现问题。", L"问题", MB_OK | MB_ICONINFORMATION);
+            } else {
+                std::wstring msg;
+                for (int ln : g_errorLines) {
+                    if (ln > 0) {
+                        wchar_t buf[64];
+                        swprintf(buf, 64, L"第 %d 行\n", ln);
+                        msg += buf;
+                    }
+                }
+                MessageBoxW(hWnd, msg.c_str(), L"问题列表", MB_OK | MB_ICONINFORMATION);
+            }
+            return 0;
+        }
+        case 1012: {
+            // 查找/替换（简单输入框）
+            wchar_t findBuf[256] = L"";
+            wcscpy(findBuf, g_lastFind.c_str());
+            // 用简易对话框：先问查找内容
+            if (InputBoxW(hWnd, L"查找", L"输入要查找的文字：", findBuf, 256)) {
+                g_lastFind = findBuf;
+                if (!FindNextW(g_lastFind, true, true))
+                    MessageBoxW(hWnd, L"未找到。", L"查找", MB_OK);
+            }
+            return 0;
+        }
         case 1008:
             DoCheckUpdate();
             return 0;
@@ -1021,6 +1684,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             case 'O': SendMessageW(hWnd, WM_COMMAND, 1003, 0); return 0;
             case 'N': SendMessageW(hWnd, WM_COMMAND, 1007, 0); return 0;
             case VK_OEM_COMMA: SendMessageW(hWnd, WM_COMMAND, 1010, 0); return 0;
+            case 'F': SendMessageW(hWnd, WM_COMMAND, 1012, 0); return 0;
             }
         }
         break;
@@ -1067,6 +1731,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
     AppendMenuW(hFile, MF_STRING, 1002, L"编译(&B)\tCtrl+B");
     AppendMenuW(hFile, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(hFile, MF_STRING, 1006, L"清空输出");
+    AppendMenuW(hFile, MF_STRING, 1011, L"问题列表…");
     AppendMenuW(hFile, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(hFile, MF_STRING, 1008, L"检查更新(&U)…");
     AppendMenuW(hFile, MF_STRING, 1010, L"首选项(&P)…\tCtrl+,");
