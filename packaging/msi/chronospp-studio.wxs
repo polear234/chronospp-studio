@@ -40,13 +40,13 @@
               <Shortcut Id="StartMenuShortcut"
                         Directory="ProgramMenuDir"
                         Name="Chronospp Studio"
-                        Description="Chronospp 语言的编辑器"
+                        Description="Editor for Chronospp language"
                         WorkingDirectory="INSTALLDIR"
                         Icon="StudioIcon" />
               <Shortcut Id="DesktopShortcut"
                         Directory="DesktopFolder"
                         Name="Chronospp Studio"
-                        Description="Chronospp 语言的编辑器"
+                        Description="Editor for Chronospp language"
                         WorkingDirectory="INSTALLDIR"
                         Icon="StudioIcon" />
             </File>
