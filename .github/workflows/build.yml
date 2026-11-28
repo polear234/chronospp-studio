@@ -1,0 +1,86 @@
+name: Build
+
+on:
+  push:
+    tags: [ 'v*' ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  # ── Windows 构建 ──────────────────────────
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 找 g++
+        id: gcc
+        shell: pwsh
+        run: |
+          $g = Get-Command g++ -ErrorAction SilentlyContinue
+          if (-not $g) {
+            $cand = "C:\ProgramData\mingw64\mingw64\bin\g++.exe"
+            if (Test-Path $cand) { $g = @{ Source = $cand } }
+          }
+          if (-not $g) {
+            Write-Host "安装 MinGW..."
+            choco install mingw -y --no-progress
+            $env:PATH = "C:\ProgramData\mingw64\mingw64\bin;$env:PATH"
+            $g = Get-Command g++ -ErrorAction SilentlyContinue
+          }
+          if (-not $g) { throw "找不到 g++" }
+          Write-Host "编译器: $($g.Source)"
+          "bin=$($g.Source)" >> $env:GITHUB_OUTPUT
+
+      - name: 编译 Studio
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          & g++ -O2 -municode -mwindows -static -static-libgcc -static-libstdc++ `
+            "src/studio_win32.cpp" `
+            -o "dist/ChronosppStudio.exe" `
+            -lcomctl32 -lshlwapi -lcomdlg32 -lgdi32 -luser32 -lshell32
+          if ($LASTEXITCODE -ne 0) { throw "编译失败" }
+          $f = Get-Item "dist/ChronosppStudio.exe"
+          Write-Host "✓ $($f.Name)  $([math]::Round($f.Length/1KB)) KB"
+
+      - name: 打 ZIP（含说明）
+        shell: pwsh
+        run: |
+          $tmp = "pkg"
+          New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+          Copy-Item "dist/ChronosppStudio.exe" "$tmp/"
+          Copy-Item "README.md" "$tmp/"
+          if (Test-Path "examples") { Copy-Item "examples" "$tmp/examples" -Recurse }
+          Compress-Archive -Path "$tmp/*" -DestinationPath "dist/ChronosppStudio-windows.zip" -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: studio-windows
+          path: |
+            dist/ChronosppStudio.exe
+            dist/*.zip
+          retention-days: 30
+
+  # ── 发布 ──────────────────────────────────
+  release:
+    needs: [ windows ]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: 整理产物
+        run: |
+          mkdir -p out
+          find artifacts -type f \( -name "*.exe" -o -name "*.zip" \) -exec cp {} out/ \;
+          ls -lh out/
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: out/*
+          generate_release_notes: true
