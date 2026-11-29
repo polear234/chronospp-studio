@@ -30,7 +30,8 @@ echo "编译器: $CXX"
 
 "$CXX" -O2 -municode -mwindows -static -static-libgcc -static-libstdc++ \
     "$HERE/src/studio_win32.cpp" -o "$OUT" \
-    -lcomctl32 -lshlwapi -lcomdlg32 -lgdi32 -luser32 -lshell32
+    -lcomctl32 -lshlwapi -lcomdlg32 -lgdi32 -luser32 -lshell32 \
+    -lwinhttp -lurlmon
 
 SIZE=$(stat -c%s "$OUT" 2>/dev/null || stat -f%z "$OUT" 2>/dev/null || echo 0)
 echo "✓ 构建成功: $OUT ($((SIZE / 1024)) KB)"

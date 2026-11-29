@@ -46,6 +46,7 @@
 #define CLR_FG_DIM      RGB(133, 133, 133)
 #define CLR_LINENUM     RGB(90, 90, 90)
 #define CLR_CURLINE     RGB(40, 40, 40)
+#define CLR_BRACKET     RGB(75, 75, 75)   // 括号匹配底色（对齐 GTK 版 #4B4B4B）
 
 #define CLR_KW          RGB(86, 156, 214)
 #define CLR_STR         RGB(206, 145, 120)
@@ -239,6 +240,83 @@ bool SaveTextFile(const std::wstring& path, const std::wstring& text) {
     return f.good();
 }
 
+// ── 括号匹配 ─────────────────────────────
+// 光标紧邻括号时，找出配对的另一个括号。
+// 返回 false 表示光标旁边没有括号。
+// 用逻辑偏移（不含 CR），和 DrawHighlight 的行列计算保持一致。
+bool FindBracketPair(const std::wstring& text, int caret, int& probe, int& match) {
+    // 光标前一个字符（优先）或当前字符
+    int candidates[2] = {caret - 1, caret};
+    probe = -1;
+    for (int k = 0; k < 2; ++k) {
+        int p = candidates[k];
+        if (p < 0 || p >= (int)text.size()) continue;
+        wchar_t c = text[p];
+        if (c == L'(' || c == L')' || c == L'[' || c == L']' || c == L'{' || c == L'}') {
+            probe = p;
+            break;
+        }
+    }
+    if (probe < 0) return false;
+
+    wchar_t pc = text[probe];
+    wchar_t open, close;
+    bool forward;
+    if (pc == L'(') { open = L'('; close = L')'; forward = true; }
+    else if (pc == L')') { open = L'('; close = L')'; forward = false; }
+    else if (pc == L'[') { open = L'['; close = L']'; forward = true; }
+    else if (pc == L']') { open = L'['; close = L']'; forward = false; }
+    else if (pc == L'{') { open = L'{'; close = L'}'; forward = true; }
+    else { open = L'{'; close = L'}'; forward = false; }
+
+    // 从 probe 的相邻位置开始扫，depth 记录当前嵌套层数
+    int depth = 0;
+    int step = forward ? 1 : -1;
+    int p = probe + step;
+    for (; p >= 0 && p < (int)text.size(); p += step) {
+        wchar_t c = text[p];
+        if (c == open && forward) {
+            depth++;                                      // 又开了一层
+        } else if (c == close && forward) {
+            if (depth == 0) { match = p; return true; }    // 找到配对
+            depth--;
+        } else if (c == close && !forward) {
+            depth++;                                      // 往回扫：闭括号又深一层
+        } else if (c == open && !forward) {
+            if (depth == 0) { match = p; return true; }
+            depth--;
+        }
+    }
+    return false;
+}
+
+// 计算从文本开头到 off 的像素偏移（按行 + 列）
+// 注意：Edit 控件的文本用 \r\n 换行，\r 不占宽度，计算列宽时要剥掉。
+bool OffsetToXY(HDC hdc, const std::wstring& text, int off, int rcLeft, int rcTop,
+                int& outX, int& outY) {
+    int lineNo = 0;
+    int lineStart = 0;
+    for (int i = 0; i < off && i < (int)text.size(); ++i) {
+        if (text[i] == L'\n') { lineNo++; lineStart = i + 1; }
+    }
+    outY = rcTop + 4 + lineNo * LINE_H;
+    int col = off - lineStart;
+    int x = rcLeft + GUTTER_W + 8;
+    if (col > 0) {
+        // 去掉 \r，否则 GetTextExtentPoint32W 会把换行符算进宽度
+        std::wstring prefix;
+        prefix.reserve(col);
+        for (int i = lineStart; i < lineStart + col && i < (int)text.size(); ++i) {
+            if (text[i] != L'\r') prefix.push_back(text[i]);
+        }
+        SIZE sz;
+        GetTextExtentPoint32W(hdc, prefix.c_str(), (int)prefix.size(), &sz);
+        x += sz.cx;
+    }
+    outX = x;
+    return true;
+}
+
 // ── 语法高亮 ─────────────────────────────
 void DrawHighlight(HDC hdc, RECT rc) {
     std::wstring text = GetEditText();
@@ -268,6 +346,28 @@ void DrawHighlight(HDC hdc, RECT rc) {
 
     SetBkMode(hdc, TRANSPARENT);
     SelectObject(hdc, g_hFontMono);
+
+    // 括号匹配高亮：在文字之前画底色，避免盖住字符
+    {
+        int probe = -1, match = -1;
+        if (FindBracketPair(text, (int)safeSel, probe, match)) {
+            int x, y;
+            HBRUSH br = CreateSolidBrush(CLR_BRACKET);
+            if (OffsetToXY(hdc, text, probe, rc.left, rc.top, x, y)) {
+                SIZE sz;
+                GetTextExtentPoint32W(hdc, &text[probe], 1, &sz);
+                RECT r = {x, y, x + sz.cx, y + LINE_H};
+                FillRect(hdc, &r, br);
+            }
+            if (OffsetToXY(hdc, text, match, rc.left, rc.top, x, y)) {
+                SIZE sz;
+                GetTextExtentPoint32W(hdc, &text[match], 1, &sz);
+                RECT r = {x, y, x + sz.cx, y + LINE_H};
+                FillRect(hdc, &r, br);
+            }
+            DeleteObject(br);
+        }
+    }
 
     size_t pos = 0;
     int lineNo = 0;
@@ -1345,7 +1445,25 @@ LRESULT CALLBACK EditSubclassProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPa
         }
     }
 
-    return CallWindowProcW(g_oldEditProc, hWnd, msg, wParam, lParam);
+    LRESULT r = CallWindowProcW(g_oldEditProc, hWnd, msg, wParam, lParam);
+
+    // 光标可能移动了：让括号匹配高亮跟着刷新。
+    // 只在会动光标的消息上重绘，避免每次按键都整屏重画。
+    switch (msg) {
+    case WM_KEYUP:
+        if (wParam == VK_LEFT || wParam == VK_RIGHT || wParam == VK_UP ||
+            wParam == VK_DOWN || wParam == VK_HOME || wParam == VK_END ||
+            wParam == VK_PRIOR || wParam == VK_NEXT) {
+            InvalidateRect(hWnd, nullptr, FALSE);
+        }
+        break;
+    case WM_LBUTTONUP:
+    case WM_CHAR:
+        InvalidateRect(hWnd, nullptr, FALSE);
+        break;
+    }
+
+    return r;
 }
 
 // ── 窗口过程 ─────────────────────────────
