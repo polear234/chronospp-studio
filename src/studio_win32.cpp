@@ -924,6 +924,145 @@ void RunCapture(const std::wstring& cmdline) {
     }
 }
 
+// ── 调试器 ──────────────────────────────
+// 和 chpp 调试模式双向通信：后台线程读 stdout 追加到输出面板，
+// 主线程通过 DbgSend 写命令到 stdin。
+
+HANDLE g_dbgIn  = INVALID_HANDLE_VALUE;   // 我们写（子进程 stdin）
+HANDLE g_dbgOut = INVALID_HANDLE_VALUE;   // 我们读（子进程 stdout/stderr）
+HANDLE g_dbgProc = nullptr;
+HANDLE g_dbgThread = nullptr;
+volatile bool g_dbgActive = false;
+HWND g_hDbgBar = nullptr;
+
+struct DbgReadArg {
+    HANDLE out;
+};
+
+DWORD WINAPI DbgReadThread(LPVOID param) {
+    HANDLE out = ((DbgReadArg*)param)->out;
+    delete (DbgReadArg*)param;
+
+    char buf[4096];
+    DWORD n = 0;
+    std::string partial;
+    while (ReadFile(out, buf, sizeof(buf) - 1, &n, nullptr) && n > 0) {
+        buf[n] = 0;
+        partial += std::string(buf, n);
+        // 按行推进，避免长输出堵住
+        size_t pos;
+        while ((pos = partial.find('\n')) != std::string::npos) {
+            std::string line = partial.substr(0, pos);
+            partial.erase(0, pos + 1);
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            int wlen = MultiByteToWideChar(CP_UTF8, 0, line.c_str(), (int)line.size(), nullptr, 0);
+            std::wstring w(wlen, 0);
+            MultiByteToWideChar(CP_UTF8, 0, line.c_str(), (int)line.size(), &w[0], wlen);
+            // 追加输出要走 UI 线程，这里直接发消息（WM_APP+10 处理）
+            std::wstring* payload = new std::wstring(w);
+            PostMessageW(g_hMain, WM_APP + 10, 0, (LPARAM)payload);
+        }
+    }
+    if (!partial.empty()) {
+        int wlen = MultiByteToWideChar(CP_UTF8, 0, partial.c_str(), (int)partial.size(), nullptr, 0);
+        std::wstring w(wlen, 0);
+        MultiByteToWideChar(CP_UTF8, 0, partial.c_str(), (int)partial.size(), &w[0], wlen);
+        std::wstring* payload = new std::wstring(w);
+        PostMessageW(g_hMain, WM_APP + 10, 0, (LPARAM)payload);
+    }
+    return 0;
+}
+
+void DbgSend(const char* cmd) {
+    if (!g_dbgActive || g_dbgIn == INVALID_HANDLE_VALUE) return;
+    std::string line = std::string(cmd) + "\n";
+    DWORD written = 0;
+    WriteFile(g_dbgIn, line.data(), (DWORD)line.size(), &written, nullptr);
+}
+
+void DbgStop() {
+    if (g_dbgIn != INVALID_HANDLE_VALUE) {
+        CloseHandle(g_dbgIn);
+        g_dbgIn = INVALID_HANDLE_VALUE;
+    }
+    if (g_dbgOut != INVALID_HANDLE_VALUE) {
+        CloseHandle(g_dbgOut);
+        g_dbgOut = INVALID_HANDLE_VALUE;
+    }
+    if (g_dbgProc) {
+        CloseHandle(g_dbgProc);
+        g_dbgProc = nullptr;
+    }
+    if (g_dbgThread) {
+        CloseHandle(g_dbgThread);
+        g_dbgThread = nullptr;
+    }
+    g_dbgActive = false;
+    if (g_hDbgBar) EnableWindow(g_hDbgBar, FALSE);
+}
+
+void DoDebug() {
+    if (g_filePath.empty()) {
+        MessageBoxW(g_hMain, L"请先保存文件再调试。", L"调试", MB_ICONINFORMATION);
+        return;
+    }
+    if (g_dirty) SaveTextFile(g_filePath, GetEditText());
+    DbgStop();
+
+    AppendOutput(L"");
+    AppendOutput(L"> 调试 " + g_filePath + L"（F6 继续 / F7 单步 / F8 进入）");
+
+    SECURITY_ATTRIBUTES sa = { sizeof(sa), nullptr, TRUE };
+    HANDLE childInRd = INVALID_HANDLE_VALUE, childOutWr = INVALID_HANDLE_VALUE;
+    if (!CreatePipe(&childInRd, &g_dbgIn, &sa, 0)) {
+        AppendOutput(L"[错误] 无法创建输入管道");
+        return;
+    }
+    if (!CreatePipe(&g_dbgOut, &childOutWr, &sa, 0)) {
+        CloseHandle(childInRd);
+        if (g_dbgIn != INVALID_HANDLE_VALUE) { CloseHandle(g_dbgIn); g_dbgIn = INVALID_HANDLE_VALUE; }
+        AppendOutput(L"[错误] 无法创建输出管道");
+        return;
+    }
+    SetHandleInformation(g_dbgIn, HANDLE_FLAG_INHERIT, 0);
+    SetHandleInformation(g_dbgOut, HANDLE_FLAG_INHERIT, 0);
+
+    STARTUPINFOW si = { sizeof(si) };
+    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    si.hStdInput = childInRd;
+    si.hStdOutput = childOutWr;
+    si.hStdError = childOutWr;
+    PROCESS_INFORMATION pi = {};
+
+    std::wstring cmd = L"\"" + FindChpp() + L"\" run --debug \"" + g_filePath + L"\"";
+    BOOL ok = CreateProcessW(nullptr, &cmd[0], nullptr, nullptr, TRUE,
+                             CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+    CloseHandle(childInRd);
+    CloseHandle(childOutWr);
+    if (!ok) {
+        DbgStop();
+        AppendOutput(L"[错误] 无法启动 chpp.exe（请确认它和本程序在同一目录）");
+        return;
+    }
+    g_dbgProc = pi.hProcess;
+    CloseHandle(pi.hThread);
+
+    DbgReadArg* arg = new DbgReadArg{g_dbgOut};
+    g_dbgThread = CreateThread(nullptr, 0, DbgReadThread, arg, 0, nullptr);
+
+    g_dbgActive = true;
+    if (g_hDbgBar) EnableWindow(g_hDbgBar, TRUE);
+}
+
+void DbgContinue() { DbgSend("c"); }
+void DbgNext()     { DbgSend("n"); }
+void DbgStep()     { DbgSend("s"); }
+void DbgOut()      { DbgSend("o"); }
+void DbgStack()    { DbgSend("bt"); }
+void DbgLocals()   { DbgSend("l"); }
+void DbgQuit()     { DbgSend("q"); DbgStop(); }
+
 void DoRun() {
     if (g_filePath.empty()) {
         MessageBoxW(g_hMain, L"请先保存文件再运行。", L"运行", MB_ICONINFORMATION);
@@ -1558,6 +1697,18 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     case WM_ERASEBKGND:
         return 1;
 
+    case WM_APP + 10: {
+        // 调试线程投递来的输出行
+        std::wstring* payload = (std::wstring*)lParam;
+        if (payload) {
+            AppendOutput(*payload);
+            delete payload;
+        }
+        return 0;
+    }
+    case WM_CLOSE:
+        DbgStop();
+        break;
     case WM_PAINT: {
         PAINTSTRUCT ps;
         HDC hdc = BeginPaint(hWnd, &ps);
@@ -1702,6 +1853,14 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         int id = LOWORD(wParam);
         switch (id) {
         case 1001: DoRun(); return 0;
+        case 1020: DoDebug(); return 0;
+        case 1021: if (g_dbgActive) DbgContinue(); return 0;
+        case 1022: if (g_dbgActive) DbgNext(); return 0;
+        case 1023: if (g_dbgActive) DbgStep(); return 0;
+        case 1024: if (g_dbgActive) DbgOut(); return 0;
+        case 1025: if (g_dbgActive) DbgStack(); return 0;
+        case 1026: if (g_dbgActive) DbgLocals(); return 0;
+        case 1027: if (g_dbgActive) DbgQuit(); return 0;
         case 1002: DoBuild(); return 0;
         case 1003: {
             std::wstring path;
@@ -1795,6 +1954,9 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
     case WM_KEYDOWN: {
         if (wParam == VK_F5) { DoRun(); return 0; }
+        if (wParam == VK_F6) { DoDebug(); return 0; }
+        if (wParam == VK_F7) { if (g_dbgActive) DbgNext(); return 0; }
+        if (wParam == VK_F8) { if (g_dbgActive) DbgStep(); return 0; }
         if (GetKeyState(VK_CONTROL) & 0x8000) {
             switch (wParam) {
             case 'S': SendMessageW(hWnd, WM_COMMAND, 1004, 0); return 0;
@@ -1846,6 +2008,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
     AppendMenuW(hFile, MF_STRING, 1005, L"另存为(&A)");
     AppendMenuW(hFile, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(hFile, MF_STRING, 1001, L"运行(&R)\tF5");
+    AppendMenuW(hFile, MF_STRING, 1020, L"调试(&D)\tF6");
     AppendMenuW(hFile, MF_STRING, 1002, L"编译(&B)\tCtrl+B");
     AppendMenuW(hFile, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(hFile, MF_STRING, 1006, L"清空输出");

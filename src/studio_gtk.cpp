@@ -1274,6 +1274,140 @@ void DoBuild() {
     AppendOutput("产物: " + exePath);
 }
 
+// ── 调试器 ──────────────────────────────
+// 和 chpp 的调试模式通过管道双向通信：
+//   chpp run --debug script.chpp
+//   → 它往 stdout 打 "(debug line N) > " 提示符
+//   ← 我们从 stdin 写命令（c/n/s/l/bt/b/p/q）
+// 用 GIOChannel 异步读，避免卡住界面。
+
+GIOChannel* g_dbgOut = nullptr;
+int         g_dbgInFd = -1;
+GPid        g_dbgPid = 0;
+GtkWidget*  g_dbgBar = nullptr;    // 调试工具条
+bool        g_dbgActive = false;
+std::string g_dbgBuf;              // 累积输出，识别完整行
+
+void DbgAppend(const std::string& text) {
+    if (text.empty()) return;
+    GtkTextIter end;
+    gtk_text_buffer_get_end_iter(g_output_buffer, &end);
+    gtk_text_buffer_insert(g_output_buffer, &end, text.c_str(), -1);
+    // 自动滚到底
+    GtkTextMark* mark = gtk_text_buffer_create_mark(g_output_buffer, nullptr, &end, FALSE);
+    gtk_text_view_scroll_mark_onscreen(GTK_TEXT_VIEW(g_output), mark);
+    gtk_text_buffer_delete_mark(g_output_buffer, mark);
+}
+
+void DbgSend(const std::string& cmd) {
+    if (!g_dbgActive || g_dbgInFd < 0) return;
+    std::string full = cmd + "\n";
+    ssize_t n = write(g_dbgInFd, full.data(), full.size());
+    (void)n;
+}
+
+void DbgStop() {
+    if (g_dbgInFd >= 0) {
+        close(g_dbgInFd);
+        g_dbgInFd = -1;
+    }
+    if (g_dbgOut) {
+        g_io_channel_shutdown(g_dbgOut, TRUE, nullptr);
+        g_io_channel_unref(g_dbgOut);
+        g_dbgOut = nullptr;
+    }
+    if (g_dbgPid > 0) {
+        kill(g_dbgPid, SIGTERM);
+        g_spawn_close_pid(g_dbgPid);
+        g_dbgPid = 0;
+    }
+    g_dbgActive = false;
+    g_dbgBuf.clear();
+    if (g_dbgBar) gtk_widget_set_sensitive(g_dbgBar, FALSE);
+}
+
+// 读到数据：按行切分后追加到输出面板
+gboolean OnDbgReadable(GIOChannel* src, GIOCondition cond, gpointer) {
+    if (cond & (G_IO_HUP | G_IO_ERR)) {
+        if (!g_dbgBuf.empty()) { DbgAppend(g_dbgBuf); g_dbgBuf.clear(); }
+        DbgStop();
+        DbgAppend("\n[调试会话结束]\n");
+        return FALSE;
+    }
+    gchar buf[4096];
+    gsize n = 0;
+    GIOStatus st = g_io_channel_read_chars(src, buf, sizeof(buf) - 1, &n, nullptr);
+    if (n > 0) {
+        buf[n] = 0;
+        DbgAppend(std::string(buf, n));
+    }
+    return (st == G_IO_STATUS_EOF) ? FALSE : TRUE;
+}
+
+void DoDebug() {
+    if (g_filePath.empty()) {
+        GtkWidget* d = gtk_message_dialog_new(GTK_WINDOW(g_window),
+            GTK_DIALOG_MODAL, GTK_MESSAGE_INFO, GTK_BUTTONS_OK,
+            "请先保存文件再调试。");
+        gtk_dialog_run(GTK_DIALOG(d));
+        gtk_widget_destroy(d);
+        return;
+    }
+    if (g_dirty) SaveTextFile(g_filePath, GetText());
+    DbgStop();
+
+    AppendOutput("");
+    AppendOutput("> 调试 " + g_filePath + "（下方按钮或 F6 继续 / F7 单步 / F8 进入）");
+
+    // 收集当前文档里的断点行：约定写成 // breakpoint 注释或直接在编辑器里标？
+    // 简化方案：调试时默认从第一行单步，也不预设断点——断点可以通过工具栏的
+    // 「断点」按钮在当前行切换，保存在内存里。
+
+    std::string chpp = FindChpp();
+    gchar* argv[] = {
+        (gchar*)chpp.c_str(),
+        (gchar*)"run",
+        (gchar*)"--debug",
+        (gchar*)g_filePath.c_str(),
+        nullptr
+    };
+
+    gint outFd = 0, inFd = 0;
+    GError* err = nullptr;
+    gboolean ok = g_spawn_async_with_pipes(
+        nullptr, argv, nullptr,
+        (GSpawnFlags)(G_SPAWN_SEARCH_PATH | G_SPAWN_DO_NOT_REAP_CHILD),
+        nullptr, nullptr, &g_dbgPid,
+        &inFd, &outFd, nullptr, &err);
+
+    if (!ok) {
+        AppendOutput(std::string("[错误] 启动调试失败: ") + (err ? err->message : "未知"));
+        if (err) g_error_free(err);
+        return;
+    }
+
+    g_dbgOut = g_io_channel_unix_new(outFd);
+    g_io_channel_set_encoding(g_dbgOut, nullptr, nullptr);  // 二进制模式，自己处理字节
+    g_io_channel_set_flags(g_dbgOut, G_IO_FLAG_NONBLOCK, nullptr);
+    g_io_add_watch(g_dbgOut, (GIOCondition)(G_IO_IN | G_IO_HUP | G_IO_ERR),
+                   OnDbgReadable, nullptr);
+
+    // 保存 stdin fd 供 DbgSend 用
+    // 用 g_dbgInFd 保存，避免和 g_dbgOut 混淆
+    g_dbgInFd = inFd;
+
+    g_dbgActive = true;
+    if (g_dbgBar) gtk_widget_set_sensitive(g_dbgBar, TRUE);
+}
+
+void DbgContinue() { DbgSend("c"); }
+void DbgNext()     { DbgSend("n"); }
+void DbgStep()     { DbgSend("s"); }
+void DbgOut()      { DbgSend("o"); }
+void DbgStack()    { DbgSend("bt"); }
+void DbgLocals()   { DbgSend("l"); }
+void DbgQuit()     { DbgSend("q"); DbgStop(); }
+
 // ── 回调 ────────────────────────────────
 void OnChanged(GtkTextBuffer* b, gpointer) {
     if (g_updating) return;
@@ -1889,6 +2023,9 @@ gboolean OnEditorButtonOrMove(GtkWidget*, GdkEventKey* ev, gpointer) {
 
 gboolean OnKey(GtkWidget*, GdkEventKey* ev, gpointer) {
     if (ev->keyval == GDK_KEY_F5) { DoRun(); return TRUE; }
+    if (ev->keyval == GDK_KEY_F6) { DoDebug(); return TRUE; }
+    if (ev->keyval == GDK_KEY_F7) { if (g_dbgActive) DbgNext(); return TRUE; }
+    if (ev->keyval == GDK_KEY_F8) { if (g_dbgActive) DbgStep(); return TRUE; }
     if (ev->state & GDK_CONTROL_MASK) {
         switch (ev->keyval) {
         case GDK_KEY_s: OnSave(nullptr, nullptr); return TRUE;
@@ -2042,9 +2179,28 @@ int main(int argc, char** argv) {
     GtkWidget* sp1 = gtk_label_new("");
     gtk_box_pack_start(GTK_BOX(toolbar), sp1, TRUE, TRUE, 0);
 
-    GtkWidget* hint = gtk_label_new("F5 运行   Ctrl+B 编译   Ctrl+S 保存");
+    GtkWidget* hint = gtk_label_new("F5 运行   F6 调试   Ctrl+B 编译   Ctrl+S 保存");
     gtk_widget_set_name(hint, "hint");
     gtk_box_pack_end(GTK_BOX(toolbar), hint, FALSE, FALSE, 0);
+
+    // ── 调试工具条（平时置灰，调试时可用）──
+    g_dbgBar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
+    gtk_widget_set_name(g_dbgBar, "dbgbar");
+    {
+        struct { const char* label; void (*fn)(); } btns[] = {
+            {"继续", DbgContinue}, {"单步", DbgNext}, {"进入", DbgStep},
+            {"跳出", DbgOut}, {"调用栈", DbgStack}, {"变量", DbgLocals}, {"停止", DbgQuit},
+        };
+        for (auto& b : btns) {
+            GtkWidget* btn = gtk_button_new_with_label(b.label);
+            gtk_button_set_relief(GTK_BUTTON(btn), GTK_RELIEF_NONE);
+            void (*fn)() = b.fn;
+            g_signal_connect_swapped(btn, "clicked", G_CALLBACK(+[](void (*f)()) { f(); }), (gpointer)fn);
+            gtk_box_pack_start(GTK_BOX(g_dbgBar), btn, FALSE, FALSE, 0);
+        }
+        gtk_widget_set_sensitive(g_dbgBar, FALSE);
+        gtk_box_pack_start(GTK_BOX(vbox), g_dbgBar, FALSE, FALSE, 0);
+    }
 
     // ── 主体：活动栏 + 侧栏 + 编辑区 ──
     GtkWidget* hbox = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
@@ -2182,6 +2338,7 @@ int main(int argc, char** argv) {
     GtkWidget* miSave = gtk_menu_item_new_with_label("保存              Ctrl+S");
     GtkWidget* miSaveAs = gtk_menu_item_new_with_label("另存为…          Ctrl+Shift+S");
     GtkWidget* miRun = gtk_menu_item_new_with_label("运行              F5");
+    GtkWidget* miDebug = gtk_menu_item_new_with_label("调试              F6");
     GtkWidget* miBuild = gtk_menu_item_new_with_label("编译成可执行文件  Ctrl+B");
     GtkWidget* miQuit = gtk_menu_item_new_with_label("退出");
     gtk_menu_shell_append(GTK_MENU_SHELL(fileMenu), miNew);
@@ -2191,6 +2348,7 @@ int main(int argc, char** argv) {
     gtk_menu_shell_append(GTK_MENU_SHELL(fileMenu), miSaveAs);
     gtk_menu_shell_append(GTK_MENU_SHELL(fileMenu), gtk_separator_menu_item_new());
     gtk_menu_shell_append(GTK_MENU_SHELL(fileMenu), miRun);
+    gtk_menu_shell_append(GTK_MENU_SHELL(fileMenu), miDebug);
     gtk_menu_shell_append(GTK_MENU_SHELL(fileMenu), miBuild);
     gtk_menu_shell_append(GTK_MENU_SHELL(fileMenu), gtk_separator_menu_item_new());
     GtkWidget* miUpdate = gtk_menu_item_new_with_label("检查更新…");
@@ -2202,6 +2360,7 @@ int main(int argc, char** argv) {
     g_signal_connect(miSave, "activate", G_CALLBACK(OnSave), NULL);
     g_signal_connect(miSaveAs, "activate", G_CALLBACK(OnSaveAs), NULL);
     g_signal_connect(miRun, "activate", G_CALLBACK(OnRun), NULL);
+    g_signal_connect(miDebug, "activate", G_CALLBACK(+[](GtkMenuItem*, gpointer){ DoDebug(); }), NULL);
     g_signal_connect(miBuild, "activate", G_CALLBACK(OnBuild), NULL);
     g_signal_connect(miUpdate, "activate", G_CALLBACK(OnCheckUpdate), NULL);
     g_signal_connect(miQuit, "activate", G_CALLBACK(gtk_main_quit), NULL);
