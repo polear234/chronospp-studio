@@ -42,6 +42,11 @@
 // ── 配色 ─────────────────────────────────
 #define CLR_BG          RGB(30, 30, 30)
 #define CLR_ACTIVITY    RGB(51, 51, 51)
+#define CLR_SIDEBAR     RGB(37, 37, 38)   // #252526
+#define CLR_TAB         RGB(45, 45, 45)   // #2D2D2D
+#define CLR_TAB_ACTIVE  RGB(30, 30, 30)   // #1E1E1E
+#define CLR_BORDER      RGB(60, 60, 60)   // #3C3C3C
+#define CLR_SEL         RGB(38, 79, 120)  // #264F78
 #define CLR_STATUS      RGB(0, 122, 204)
 #define CLR_FG          RGB(204, 204, 204)
 #define CLR_FG_DIM      RGB(133, 133, 133)
@@ -58,12 +63,15 @@
 #define CLR_FN          RGB(220, 220, 170)
 #define CLR_TYPE        RGB(78, 201, 176)
 
-#define GUTTER_W        56
-#define SIDEBAR_W       180
-#define TABBAR_H        28
+// 尺寸与 Linux(GTK) 版逐项对齐
+#define ACTIVITY_W      48      // 最左侧图标活动栏
+#define SIDEBAR_W       220     // 文件树侧栏（不含活动栏）
+#define GUTTER_W        52      // 行号栏
+#define TABBAR_H        35      // 标签栏
 #define TOOLBAR_H       36
 #define STATUS_H        22
 #define OUTPUT_H        160
+#define PANELHEAD_H     26      // 输出面板标题栏（输出/问题/清空）
 #define LINE_H_DEFAULT  19
 // 实际行高按字体度量算，保证行号栏和 RichEdit 的正文严格对齐
 int g_lineH = LINE_H_DEFAULT;
@@ -215,7 +223,7 @@ void SetEditText(const std::wstring& text) {
         cf.dwMask = CFM_COLOR | CFM_FACE | CFM_SIZE;
         cf.crTextColor = CLR_FG;
         wcscpy_s(cf.szFaceName, L"Consolas");
-        cf.yHeight = 15 * 20;
+        cf.yHeight = 10 * 20;   // 对齐 GTK 版 13px ≈ 10pt
         SendMessageW(g_hEdit, EM_SETCHARFORMAT, SCF_ALL, (LPARAM)&cf);
     }
     ApplySyntaxColors();
@@ -387,7 +395,8 @@ void DrawGutter(HDC hdc, RECT rc) {
     for (int line = 0; line < lines && line < 100000; ++line) {
         wchar_t num[16];
         swprintf(num, 16, L"%d", line + 1);
-        RECT nr = {g.left, rc.top + line * g_lineH, g.right - 12, rc.top + (line + 1) * g_lineH};
+        RECT nr = {g.left, rc.top + line * g_lineH, g.right - 12,
+                   rc.top + (line + 1) * g_lineH};
         SetTextColor(hdc, line == curLine ? CLR_FG : CLR_LINENUM);
         DrawTextW(hdc, num, -1, &nr, DT_RIGHT | DT_TOP | DT_SINGLELINE);
 
@@ -456,7 +465,7 @@ std::wstring FindChpp() {
 //  自更新
 // ══════════════════════════════════════════
 
-#define STUDIO_VERSION      L"1.4.0"
+#define STUDIO_VERSION      L"1.5.0"
 #define REPO_OWNER          L"polear234"
 #define REPO_NAME           L"chronospp-studio"
 #define UPDATE_API_URL      L"https://api.github.com/repos/polear234/chronospp-studio/releases/latest"
@@ -727,12 +736,13 @@ void ShowPreferences(HWND owner) {
             cf.dwMask = CFM_COLOR | CFM_FACE | CFM_SIZE;
             cf.crTextColor = CLR_FG;
             wcscpy_s(cf.szFaceName, L"Consolas");
-            cf.yHeight = 15 * 20;   // 15pt，与字体高度匹配
+            cf.yHeight = 10 * 20;   // 对齐 GTK 版 13px ≈ 10pt
             SendMessageW(g_hEdit, EM_SETCHARFORMAT, SCF_ALL, (LPARAM)&cf);
         }
         // 编辑区不要默认的页边距
+        // 对齐 GTK：left_margin 6 / right_margin 8
         SendMessageW(g_hEdit, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN,
-                     MAKELPARAM(4, 4));
+                     MAKELPARAM(6, 8));
         SendMessageW(g_hOutput, WM_SETFONT, (WPARAM)g_hFontMono, TRUE);
         InvalidateRect(owner, nullptr, TRUE);
     }
@@ -1607,7 +1617,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             ES_AUTOHSCROLL | ES_WANTRETURN | WS_VSCROLL,
             0, 0, 100, 100, hWnd, (HMENU)1, g_hInst, nullptr);
 
-        g_hFontMono = CreateFontW(-15, 0, 0, 0, FW_NORMAL, 0, 0, 0,
+        g_hFontMono = CreateFontW(-16, 0, 0, 0, FW_NORMAL, 0, 0, 0,
             DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
             CLEARTYPE_QUALITY, FIXED_PITCH | FF_MODERN, L"Consolas");
 
@@ -1648,16 +1658,20 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             outputH = avail - minEdit;
             if (outputH < 0) outputH = 0;
         }
-        int outputY = statusY - outputH;
-        int editH = outputY - TOOLBAR_H - TABBAR_H;
+        int panelTop = statusY - outputH;                 // 标题栏顶
+        int outputY = panelTop + PANELHEAD_H;             // 输出控件顶
+        int outputBoxH = outputH - PANELHEAD_H;
+        if (outputBoxH < 0) outputBoxH = 0;
+        int editH = panelTop - TOOLBAR_H - TABBAR_H;
         if (editH < minEdit) editH = minEdit;
 
-        int editX = SIDEBAR_W + GUTTER_W;
+        int editX = ACTIVITY_W + SIDEBAR_W + GUTTER_W;
         int editY = TOOLBAR_H + TABBAR_H;
 
         MoveWindow(g_hEdit, editX, editY, w - editX, editH, TRUE);
         // 输出面板从侧栏右边开始，不压住侧栏
-        MoveWindow(g_hOutput, SIDEBAR_W, outputY, w - SIDEBAR_W, outputH, TRUE);
+        MoveWindow(g_hOutput, ACTIVITY_W + SIDEBAR_W, outputY,
+                   w - ACTIVITY_W - SIDEBAR_W, outputBoxH, TRUE);
 
         InvalidateRect(hWnd, nullptr, TRUE);
         return 0;
@@ -1670,7 +1684,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         GetClientRect(hWnd, &rc);
 
         // ── 点侧栏：打开文件 ──
-        if (x < SIDEBAR_W && y > TOOLBAR_H + 28) {
+        if (x >= ACTIVITY_W && x < ACTIVITY_W + SIDEBAR_W && y > TOOLBAR_H + 28) {
             int idx = (y - (TOOLBAR_H + 28)) / 18;
             if (idx >= 0 && idx < (int)g_fileRows.size()) {
                 const FileRow& r = g_fileRows[idx];
@@ -1680,8 +1694,9 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
 
         // ── 点标签栏：切换 / 关闭 ──
-        if (y >= TOOLBAR_H && y < TOOLBAR_H + TABBAR_H && x >= SIDEBAR_W) {
-            int tx = SIDEBAR_W;
+        if (y >= TOOLBAR_H && y < TOOLBAR_H + TABBAR_H &&
+            x >= ACTIVITY_W + SIDEBAR_W) {
+            int tx = ACTIVITY_W + SIDEBAR_W;
             for (size_t i = 0; i < g_docs.size(); ++i) {
                 DocW* d = g_docs[i];
                 std::wstring label = d->name();
@@ -1756,7 +1771,8 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         // 代码区
         int codeH = rc.bottom - TOOLBAR_H - STATUS_H - OUTPUT_H;
         if (codeH < 60) codeH = 60;
-        RECT codeRc = {SIDEBAR_W, TOOLBAR_H + TABBAR_H, rc.right, TOOLBAR_H + codeH};
+        RECT codeRc = {ACTIVITY_W + SIDEBAR_W, TOOLBAR_H + TABBAR_H,
+                       rc.right, TOOLBAR_H + codeH};
         HRGN codeClip = CreateRectRgn(codeRc.left, codeRc.top, codeRc.right, codeRc.bottom);
         SelectClipRgn(memDC, codeClip);
         HBRUSH codeBr = CreateSolidBrush(CLR_BG);
@@ -1767,16 +1783,42 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         // 行号栏由父窗口画；正文由 RichEdit 自己渲染（真彩色文字）
         DrawGutter(memDC, codeRc);
 
+        // ── 活动栏（最左侧图标条，和 GTK 版一致）──
+        RECT actRc = {0, TOOLBAR_H, ACTIVITY_W, rc.bottom - STATUS_H - OUTPUT_H};
+        HBRUSH actBr = CreateSolidBrush(CLR_ACTIVITY);
+        FillRect(memDC, &actRc, actBr);
+        DeleteObject(actBr);
+
+        SelectObject(memDC, g_hFontUI);
+        SetBkMode(memDC, TRANSPARENT);
+        {
+            // 三个图标：文件 / 菜单 / 设置，垂直排列，每个 40px 高
+            const wchar_t* icons[3] = {L"\uE8B7", L"\uE700", L"\uE713"};
+            const wchar_t* fallback[3] = {L"▤", L"☰", L"⚙"};
+            for (int i = 0; i < 3; ++i) {
+                RECT ir = {0, TOOLBAR_H + 6 + i * 40, ACTIVITY_W,
+                           TOOLBAR_H + 6 + i * 40 + 40};
+                SetTextColor(memDC, i == 0 ? CLR_FG : CLR_FG_DIM);
+                const wchar_t* t = icons[i];
+                SIZE sz = {0, 0};
+                GetTextExtentPoint32W(memDC, t, (int)wcslen(t), &sz);
+                if (sz.cx == 0) t = fallback[i];   // 图标字体不可用时退回符号
+                DrawTextW(memDC, t, -1, &ir, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            }
+        }
+
         // ── 侧栏（文件树）──
-        RECT sideRc = {0, TOOLBAR_H, SIDEBAR_W, rc.bottom - STATUS_H - OUTPUT_H};
-        HBRUSH sideBr = CreateSolidBrush(RGB(37, 37, 38));
+        RECT sideRc = {ACTIVITY_W, TOOLBAR_H,
+                       ACTIVITY_W + SIDEBAR_W, rc.bottom - STATUS_H - OUTPUT_H};
+        HBRUSH sideBr = CreateSolidBrush(CLR_SIDEBAR);
         FillRect(memDC, &sideRc, sideBr);
         DeleteObject(sideBr);
 
         SelectObject(memDC, g_hFontUI);
         SetBkMode(memDC, TRANSPARENT);
         SetTextColor(memDC, CLR_FG_DIM);
-        RECT sideTitle = {12, TOOLBAR_H + 6, SIDEBAR_W, TOOLBAR_H + 24};
+        RECT sideTitle = {ACTIVITY_W + 14, TOOLBAR_H + 8,
+                          ACTIVITY_W + SIDEBAR_W, TOOLBAR_H + 26};
         DrawTextW(memDC, L"资源管理器", -1, &sideTitle, DT_LEFT | DT_SINGLELINE);
 
         int fy = TOOLBAR_H + 28;
@@ -1784,18 +1826,19 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             const FileRow& r = g_fileRows[i];
             std::wstring label = (r.isDir ? L"▸ " : L"  ") + r.name;
             SetTextColor(memDC, r.isDir ? CLR_FG_DIM : CLR_FG);
-            RECT fr = {8 + r.depth * 12, fy, SIDEBAR_W - 4, fy + 18};
+            RECT fr = {ACTIVITY_W + 10 + r.depth * 12, fy,
+                       ACTIVITY_W + SIDEBAR_W - 4, fy + 18};
             DrawTextW(memDC, label.c_str(), -1, &fr, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
             fy += 18;
         }
 
         // ── 标签栏 ──
-        RECT tabRc = {SIDEBAR_W, TOOLBAR_H, rc.right, TOOLBAR_H + TABBAR_H};
-        HBRUSH tabBr = CreateSolidBrush(RGB(45, 45, 45));
+        RECT tabRc = {ACTIVITY_W + SIDEBAR_W, TOOLBAR_H, rc.right, TOOLBAR_H + TABBAR_H};
+        HBRUSH tabBr = CreateSolidBrush(CLR_TAB);
         FillRect(memDC, &tabRc, tabBr);
         DeleteObject(tabBr);
 
-        int tx = SIDEBAR_W;
+        int tx = ACTIVITY_W + SIDEBAR_W;
         for (size_t i = 0; i < g_docs.size(); ++i) {
             DocW* d = g_docs[i];
             bool active = ((int)i == g_activeDoc);
@@ -1807,21 +1850,54 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             int tw = 20 + (int)label.size() * 8;
             RECT tr = {tx, TOOLBAR_H, tx + tw, TOOLBAR_H + TABBAR_H};
 
-            HBRUSH b = CreateSolidBrush(active ? CLR_BG : RGB(45, 45, 45));
+            HBRUSH b = CreateSolidBrush(active ? CLR_TAB_ACTIVE : CLR_TAB);
             FillRect(memDC, &tr, b);
             DeleteObject(b);
 
             if (active) {
-                RECT top = {tx, TOOLBAR_H, tx + tw, TOOLBAR_H + 2};
+                RECT top = {tx, TOOLBAR_H, tx + tw, TOOLBAR_H + 1};
                 HBRUSH ac = CreateSolidBrush(CLR_STATUS);
                 FillRect(memDC, &top, ac);
                 DeleteObject(ac);
             }
 
-            SetTextColor(memDC, active ? RGB(231, 231, 231) : CLR_FG_DIM);
+            SetTextColor(memDC, active ? RGB(231, 231, 231) : CLR_FG_DIM);   // #E7E7E7
             RECT lr = {tx + 10, TOOLBAR_H + 4, tx + tw - 6, TOOLBAR_H + TABBAR_H};
             DrawTextW(memDC, label.c_str(), -1, &lr, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
             tx += tw;
+        }
+
+        // ── 输出面板标题栏 ──
+        {
+            int panelTop = rc.bottom - STATUS_H - OUTPUT_H;
+            int panelLeft = ACTIVITY_W + SIDEBAR_W;
+            RECT phRc = {panelLeft, panelTop, rc.right, panelTop + PANELHEAD_H};
+            HBRUSH phBr = CreateSolidBrush(CLR_SIDEBAR);
+            FillRect(memDC, &phRc, phBr);
+            DeleteObject(phBr);
+
+            // 顶部分隔线
+            RECT line = {panelLeft, panelTop, rc.right, panelTop + 1};
+            HBRUSH lnBr = CreateSolidBrush(CLR_BORDER);
+            FillRect(memDC, &line, lnBr);
+            DeleteObject(lnBr);
+
+            SelectObject(memDC, g_hFontUI);
+            SetBkMode(memDC, TRANSPARENT);
+
+            int cx = panelLeft + 18;
+            // 「输出」高亮
+            SetTextColor(memDC, CLR_FG);
+            RECT outR = {cx, panelTop, cx + 40, panelTop + PANELHEAD_H};
+            DrawTextW(memDC, L"输出", -1, &outR, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            cx += 46;
+            // 「问题」灰色
+            SetTextColor(memDC, CLR_FG_DIM);
+            RECT probR = {cx, panelTop, cx + 40, panelTop + PANELHEAD_H};
+            DrawTextW(memDC, L"问题", -1, &probR, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            // 「清空」靠右
+            RECT clrR = {rc.right - 70, panelTop, rc.right - 18, panelTop + PANELHEAD_H};
+            DrawTextW(memDC, L"清空", -1, &clrR, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
         }
 
         // 状态栏
@@ -1834,6 +1910,11 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         RECT stR = {12, rc.bottom - STATUS_H + 2, rc.right - 12, rc.bottom - 2};
         std::wstring st = g_filePath.empty() ? L"未打开文件" : g_filePath;
         DrawTextW(memDC, st.c_str(), -1, &stR, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+
+        // 右侧版本标识，对齐 GTK 版
+        RECT verR = {rc.right - 100, rc.bottom - STATUS_H + 2, rc.right - 12, rc.bottom - 2};
+        DrawTextW(memDC, L"Chronospp", -1, &verR,
+                  DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
 
         BitBlt(hdc, 0, 0, rc.right, rc.bottom, memDC, 0, 0, SRCCOPY);
         SelectObject(memDC, oldBmp);
