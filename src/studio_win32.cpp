@@ -456,7 +456,7 @@ std::wstring FindChpp() {
 //  自更新
 // ══════════════════════════════════════════
 
-#define STUDIO_VERSION      L"1.3.0"
+#define STUDIO_VERSION      L"1.4.0"
 #define REPO_OWNER          L"polear234"
 #define REPO_NAME           L"chronospp-studio"
 #define UPDATE_API_URL      L"https://api.github.com/repos/polear234/chronospp-studio/releases/latest"
