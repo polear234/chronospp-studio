@@ -23,6 +23,7 @@
 #include <shellapi.h>
 #include <commctrl.h>
 #include <commdlg.h>
+#include <richedit.h>
 #include <shlwapi.h>
 #include <string>
 #include <vector>
@@ -47,6 +48,8 @@
 #define CLR_LINENUM     RGB(90, 90, 90)
 #define CLR_CURLINE     RGB(40, 40, 40)
 #define CLR_BRACKET     RGB(75, 75, 75)   // 括号匹配底色（对齐 GTK 版 #4B4B4B）
+#define CLR_BG_OUT      RGB(30, 30, 30)   // 输出面板背景（与编辑区一致）
+#define CLR_FG_EDIT     RGB(204, 204, 204) // 输出面板文字
 
 #define CLR_KW          RGB(86, 156, 214)
 #define CLR_STR         RGB(206, 145, 120)
@@ -61,7 +64,9 @@
 #define TOOLBAR_H       36
 #define STATUS_H        22
 #define OUTPUT_H        160
-#define LINE_H          20
+#define LINE_H_DEFAULT  19
+// 实际行高按字体度量算，保证行号栏和 RichEdit 的正文严格对齐
+int g_lineH = LINE_H_DEFAULT;
 
 // ── 全局 ─────────────────────────────────
 HINSTANCE g_hInst;
@@ -190,16 +195,30 @@ bool IsIdentChar(wchar_t c) {
 
 // ── 文本读写 ─────────────────────────────
 std::wstring GetEditText() {
-    int len = GetWindowTextLengthW(g_hEdit);
+    // RichEdit 用 WM_GETTEXT（GetWindowTextW 在跨进程和换行正规化上不可靠）
+    int len = (int)SendMessageW(g_hEdit, WM_GETTEXTLENGTH, 0, 0);
     std::wstring buf(len + 1, 0);
-    GetWindowTextW(g_hEdit, &buf[0], len + 1);
+    SendMessageW(g_hEdit, WM_GETTEXT, (WPARAM)(len + 1), (LPARAM)&buf[0]);
     buf.resize(len);
     return buf;
 }
 
+void ApplySyntaxColors();   // 前向声明
+
 void SetEditText(const std::wstring& text) {
     SetWindowTextW(g_hEdit, text.c_str());
     g_dirty = false;
+    // 换文档后立刻按新内容上色（字体格式会被 SetWindowTextW 重置）
+    {
+        CHARFORMAT2W cf = {};
+        cf.cbSize = sizeof(cf);
+        cf.dwMask = CFM_COLOR | CFM_FACE | CFM_SIZE;
+        cf.crTextColor = CLR_FG;
+        wcscpy_s(cf.szFaceName, L"Consolas");
+        cf.yHeight = 15 * 20;
+        SendMessageW(g_hEdit, EM_SETCHARFORMAT, SCF_ALL, (LPARAM)&cf);
+    }
+    ApplySyntaxColors();
 }
 
 void AppendOutput(const std::wstring& line) {
@@ -241,198 +260,140 @@ bool SaveTextFile(const std::wstring& path, const std::wstring& text) {
 }
 
 // ── 括号匹配 ─────────────────────────────
-// 光标紧邻括号时，找出配对的另一个括号。
-// 返回 false 表示光标旁边没有括号。
-// 用逻辑偏移（不含 CR），和 DrawHighlight 的行列计算保持一致。
-bool FindBracketPair(const std::wstring& text, int caret, int& probe, int& match) {
-    // 光标前一个字符（优先）或当前字符
-    int candidates[2] = {caret - 1, caret};
-    probe = -1;
-    for (int k = 0; k < 2; ++k) {
-        int p = candidates[k];
-        if (p < 0 || p >= (int)text.size()) continue;
-        wchar_t c = text[p];
-        if (c == L'(' || c == L')' || c == L'[' || c == L']' || c == L'{' || c == L'}') {
-            probe = p;
-            break;
-        }
-    }
-    if (probe < 0) return false;
-
-    wchar_t pc = text[probe];
-    wchar_t open, close;
-    bool forward;
-    if (pc == L'(') { open = L'('; close = L')'; forward = true; }
-    else if (pc == L')') { open = L'('; close = L')'; forward = false; }
-    else if (pc == L'[') { open = L'['; close = L']'; forward = true; }
-    else if (pc == L']') { open = L'['; close = L']'; forward = false; }
-    else if (pc == L'{') { open = L'{'; close = L'}'; forward = true; }
-    else { open = L'{'; close = L'}'; forward = false; }
-
-    // 从 probe 的相邻位置开始扫，depth 记录当前嵌套层数
-    int depth = 0;
-    int step = forward ? 1 : -1;
-    int p = probe + step;
-    for (; p >= 0 && p < (int)text.size(); p += step) {
-        wchar_t c = text[p];
-        if (c == open && forward) {
-            depth++;                                      // 又开了一层
-        } else if (c == close && forward) {
-            if (depth == 0) { match = p; return true; }    // 找到配对
-            depth--;
-        } else if (c == close && !forward) {
-            depth++;                                      // 往回扫：闭括号又深一层
-        } else if (c == open && !forward) {
-            if (depth == 0) { match = p; return true; }
-            depth--;
-        }
-    }
-    return false;
-}
-
-// 计算从文本开头到 off 的像素偏移（按行 + 列）
-// 注意：Edit 控件的文本用 \r\n 换行，\r 不占宽度，计算列宽时要剥掉。
-bool OffsetToXY(HDC hdc, const std::wstring& text, int off, int rcLeft, int rcTop,
-                int& outX, int& outY) {
-    int lineNo = 0;
-    int lineStart = 0;
-    for (int i = 0; i < off && i < (int)text.size(); ++i) {
-        if (text[i] == L'\n') { lineNo++; lineStart = i + 1; }
-    }
-    outY = rcTop + 4 + lineNo * LINE_H;
-    int col = off - lineStart;
-    int x = rcLeft + GUTTER_W + 8;
-    if (col > 0) {
-        // 去掉 \r，否则 GetTextExtentPoint32W 会把换行符算进宽度
-        std::wstring prefix;
-        prefix.reserve(col);
-        for (int i = lineStart; i < lineStart + col && i < (int)text.size(); ++i) {
-            if (text[i] != L'\r') prefix.push_back(text[i]);
-        }
-        SIZE sz;
-        GetTextExtentPoint32W(hdc, prefix.c_str(), (int)prefix.size(), &sz);
-        x += sz.cx;
-    }
-    outX = x;
-    return true;
+// 按当前编辑字体重新计算行高（RichEdit 的单行高度）
+void RecalcLineHeight() {
+    if (!g_hEdit) return;
+    HDC dc = GetDC(g_hEdit);
+    HFONT old = (HFONT)SelectObject(dc, g_hFontMono);
+    TEXTMETRICW tm = {};
+    GetTextMetricsW(dc, &tm);
+    SelectObject(dc, old);
+    ReleaseDC(g_hEdit, dc);
+    g_lineH = tm.tmHeight;
+    if (g_lineH < 10) g_lineH = LINE_H_DEFAULT;
 }
 
 // ── 语法高亮 ─────────────────────────────
-void DrawHighlight(HDC hdc, RECT rc) {
+// 用 RichEdit 的字符格式上色，文字本身就是彩色的，
+// 不再依赖「父窗口画彩色文字 + EDIT 文字隐形」那套做法。
+void ApplySyntaxColors() {
+    static bool busy = false;
+    if (busy) return;      // 上色过程中会触发变更通知，先屏蔽掉
+    busy = true;
+
+    // 上色期间禁止重绘，避免闪烁
+    SendMessageW(g_hEdit, WM_SETREDRAW, FALSE, 0);
+
     std::wstring text = GetEditText();
-    int lineCount = (int)std::count(text.begin(), text.end(), L'\n') + 1;
+    int n = (int)text.size();
 
-    DWORD selStart = 0, selEnd = 0;
-    SendMessageW(g_hEdit, EM_GETSEL, (WPARAM)&selStart, (LPARAM)&selEnd);
-    DWORD safeSel = (selStart > text.size()) ? (DWORD)text.size() : selStart;
-    int curLine = (int)std::count(text.begin(), text.begin() + safeSel, L'\n');
+    CHARRANGE savedSel = {};
+    SendMessageW(g_hEdit, EM_EXGETSEL, 0, (LPARAM)&savedSel);
 
-    // 行号栏
-    RECT gutter = rc;
-    gutter.right = gutter.left + GUTTER_W;
-    HBRUSH bgBr = CreateSolidBrush(CLR_BG);
-    FillRect(hdc, &gutter, bgBr);
-    DeleteObject(bgBr);
+    // 先把全文刷成默认前景色
+    CHARFORMAT2W cf = {};
+    cf.cbSize = sizeof(cf);
+    cf.dwMask = CFM_COLOR;
+    cf.crTextColor = CLR_FG;
+    CHARRANGE all = {0, n};
+    SendMessageW(g_hEdit, EM_EXSETSEL, 0, (LPARAM)&all);
+    SendMessageW(g_hEdit, EM_SETCHARFORMAT, SCF_SELECTION, (LPARAM)&cf);
 
-    // 当前行高亮
-    if (curLine < lineCount) {
-        RECT curRc = rc;
-        curRc.top = rc.top + 4 + curLine * LINE_H;
-        curRc.bottom = curRc.top + LINE_H;
-        HBRUSH curBr = CreateSolidBrush(CLR_CURLINE);
-        FillRect(hdc, &curRc, curBr);
-        DeleteObject(curBr);
+    auto paint = [&](int from, int to, COLORREF color) {
+        if (to <= from) return;
+        CHARRANGE cr = {from, to};
+        cf.crTextColor = color;
+        SendMessageW(g_hEdit, EM_EXSETSEL, 0, (LPARAM)&cr);
+        SendMessageW(g_hEdit, EM_SETCHARFORMAT, SCF_SELECTION, (LPARAM)&cf);
+    };
+
+    int i = 0;
+    while (i < n) {
+        int start = i;
+        COLORREF color = CLR_FG;
+        bool colored = false;
+        wchar_t c = text[i];
+
+        if (c == L'/' && i + 1 < n && text[i + 1] == L'/') {
+            while (i < n && text[i] != L'\n') ++i;
+            color = CLR_CMT; colored = true;
+        } else if (c == L'"' || c == L'\'') {
+            wchar_t q = c;
+            ++i;
+            while (i < n) {
+                if (text[i] == L'\\' && i + 1 < n) { i += 2; continue; }
+                if (text[i] == q) { ++i; break; }
+                if (text[i] == L'\n') break;
+                ++i;
+            }
+            color = CLR_STR; colored = true;
+        } else if (c >= L'0' && c <= L'9') {
+            while (i < n && ((text[i] >= L'0' && text[i] <= L'9') ||
+                   text[i] == L'.' || text[i] == L'e' || text[i] == L'E')) ++i;
+            color = CLR_NUM; colored = true;
+        } else if (IsIdentChar(c)) {
+            while (i < n && IsIdentChar(text[i])) ++i;
+            std::wstring word = text.substr(start, i - start);
+            if (IsKeyword(word)) { color = CLR_KW; colored = true; }
+            else if (IsType(word)) { color = CLR_TYPE; colored = true; }
+            else if (i < n && text[i] == L'(') { color = CLR_FN; colored = true; }
+        } else {
+            ++i;
+        }
+
+        if (colored) paint(start, i, color);
     }
 
+    // 恢复光标位置
+    SendMessageW(g_hEdit, EM_EXSETSEL, 0, (LPARAM)&savedSel);
+    SendMessageW(g_hEdit, WM_SETREDRAW, TRUE, 0);
+    InvalidateRect(g_hEdit, nullptr, FALSE);
+
+    busy = false;
+}
+
+// ── 行号栏（在父窗口画，RichEdit 的左边留出 GUTTER_W）──
+void DrawGutter(HDC hdc, RECT rc) {
+    std::wstring text = GetEditText();
+
+    CHARRANGE sel = {};
+    SendMessageW(g_hEdit, EM_EXGETSEL, 0, (LPARAM)&sel);
+    int caret = (int)sel.cpMin;
+    if (caret > (int)text.size()) caret = (int)text.size();
+    int curLine = (int)std::count(text.begin(), text.begin() + caret, L'\n');
+
+    // 行号栏底色
+    RECT g = rc;
+    g.right = g.left + GUTTER_W;
+    HBRUSH br = CreateSolidBrush(CLR_BG);
+    FillRect(hdc, &g, br);
+    DeleteObject(br);
+
+    // 当前行高亮（行号栏里那一条）
+    int lines = (int)std::count(text.begin(), text.end(), L'\n') + 1;
+    if (curLine < lines) {
+        RECT r = g;
+        r.top = rc.top + curLine * g_lineH;
+        r.bottom = r.top + g_lineH;
+        HBRUSH cb = CreateSolidBrush(CLR_CURLINE);
+        FillRect(hdc, &r, cb);
+        DeleteObject(cb);
+    }
+
+    // 行号数字
     SetBkMode(hdc, TRANSPARENT);
     SelectObject(hdc, g_hFontMono);
-
-    // 括号匹配高亮：在文字之前画底色，避免盖住字符
-    {
-        int probe = -1, match = -1;
-        if (FindBracketPair(text, (int)safeSel, probe, match)) {
-            int x, y;
-            HBRUSH br = CreateSolidBrush(CLR_BRACKET);
-            if (OffsetToXY(hdc, text, probe, rc.left, rc.top, x, y)) {
-                SIZE sz;
-                GetTextExtentPoint32W(hdc, &text[probe], 1, &sz);
-                RECT r = {x, y, x + sz.cx, y + LINE_H};
-                FillRect(hdc, &r, br);
-            }
-            if (OffsetToXY(hdc, text, match, rc.left, rc.top, x, y)) {
-                SIZE sz;
-                GetTextExtentPoint32W(hdc, &text[match], 1, &sz);
-                RECT r = {x, y, x + sz.cx, y + LINE_H};
-                FillRect(hdc, &r, br);
-            }
-            DeleteObject(br);
-        }
-    }
-
     size_t pos = 0;
-    int lineNo = 0;
-    while (pos <= text.size() && lineNo < 10000) {
-        size_t nl = text.find(L'\n', pos);
-        std::wstring line = (nl == std::wstring::npos) ? text.substr(pos)
-                                                       : text.substr(pos, nl - pos);
-        int ly = rc.top + 4 + lineNo * LINE_H;
-
-        // 行号
+    for (int line = 0; line < lines && line < 100000; ++line) {
         wchar_t num[16];
-        swprintf(num, 16, L"%d", lineNo + 1);
-        RECT nr = {rc.left, ly, rc.left + GUTTER_W - 10, ly + LINE_H};
-        SetTextColor(hdc, lineNo == curLine ? CLR_FG : CLR_LINENUM);
+        swprintf(num, 16, L"%d", line + 1);
+        RECT nr = {g.left, rc.top + line * g_lineH, g.right - 12, rc.top + (line + 1) * g_lineH};
+        SetTextColor(hdc, line == curLine ? CLR_FG : CLR_LINENUM);
         DrawTextW(hdc, num, -1, &nr, DT_RIGHT | DT_TOP | DT_SINGLELINE);
 
-        // 代码着色
-        int x = rc.left + GUTTER_W + 8;
-        size_t i = 0;
-        while (i < line.size()) {
-            size_t start = i;
-            COLORREF color = CLR_FG;
-            wchar_t c = line[i];
-
-            if (c == L'/' && i + 1 < line.size() && line[i + 1] == L'/') {
-                color = CLR_CMT;
-                i = line.size();
-            } else if (c == L'"' || c == L'\'') {
-                wchar_t q = c;
-                color = CLR_STR;
-                ++i;
-                while (i < line.size()) {
-                    if (line[i] == L'\\' && i + 1 < line.size()) { i += 2; continue; }
-                    if (line[i] == q) { ++i; break; }
-                    ++i;
-                }
-            } else if (c >= L'0' && c <= L'9') {
-                color = CLR_NUM;
-                while (i < line.size() && ((line[i] >= L'0' && line[i] <= L'9') ||
-                       line[i] == L'.' || line[i] == L'e' || line[i] == L'E')) ++i;
-            } else if (IsIdentChar(c)) {
-                while (i < line.size() && IsIdentChar(line[i])) ++i;
-                std::wstring word = line.substr(start, i - start);
-                if (IsKeyword(word)) color = CLR_KW;
-                else if (IsType(word)) color = CLR_TYPE;
-                else if (i < line.size() && line[i] == L'(') color = CLR_FN;
-            } else {
-                ++i;
-            }
-
-            std::wstring tok = line.substr(start, i - start);
-            if (!tok.empty()) {
-                SetTextColor(hdc, color);
-                RECT tr = {x, ly, rc.right, ly + LINE_H};
-                DrawTextW(hdc, tok.c_str(), (int)tok.size(), &tr,
-                          DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOCLIP);
-                SIZE sz;
-                GetTextExtentPoint32W(hdc, tok.c_str(), (int)tok.size(), &sz);
-                x += sz.cx;
-            }
-        }
-
+        size_t nl = text.find(L'\n', pos);
         if (nl == std::wstring::npos) break;
         pos = nl + 1;
-        ++lineNo;
     }
 }
 
@@ -757,6 +718,21 @@ void ShowPreferences(HWND owner) {
             DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
             CLEARTYPE_QUALITY, FIXED_PITCH | FF_MODERN, L"Consolas");
         SendMessageW(g_hEdit, WM_SETFONT, (WPARAM)g_hFontMono, TRUE);
+
+        // RichEdit 的外观对齐深色主题
+        SendMessageW(g_hEdit, EM_SETBKGNDCOLOR, 0, (LPARAM)CLR_BG);
+        {
+            CHARFORMAT2W cf = {};
+            cf.cbSize = sizeof(cf);
+            cf.dwMask = CFM_COLOR | CFM_FACE | CFM_SIZE;
+            cf.crTextColor = CLR_FG;
+            wcscpy_s(cf.szFaceName, L"Consolas");
+            cf.yHeight = 15 * 20;   // 15pt，与字体高度匹配
+            SendMessageW(g_hEdit, EM_SETCHARFORMAT, SCF_ALL, (LPARAM)&cf);
+        }
+        // 编辑区不要默认的页边距
+        SendMessageW(g_hEdit, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN,
+                     MAKELPARAM(4, 4));
         SendMessageW(g_hOutput, WM_SETFONT, (WPARAM)g_hFontMono, TRUE);
         InvalidateRect(owner, nullptr, TRUE);
     }
@@ -1561,45 +1537,62 @@ void TriggerCompletionW() {
 // ── 编辑框子类化：拦截自动缩进 / 配对 / 补全 ──
 WNDPROC g_oldEditProc = nullptr;
 
+// 编辑框子类化：自动缩进 / 自动配对 / 补全 / 语法着色
+//
+// 之前回车崩溃的根因：在 WM_CHAR 里直接 EM_REPLACESEL 修改内容，
+// 会同步触发 EN_CHANGE → 我们又在里面读全文重绘 → 重入。
+// 现在：所有内容修改都走一个统一入口，并带重入标记；
+// 上色只在 EN_CHANGE 之后延迟做一次。
+static bool g_inEdit = false;      // 正在执行编辑动作
+static bool g_needColor = false;   // 文本变了，待上色
+
 LRESULT CALLBACK EditSubclassProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (g_inEdit) {
+        // 自己触发的消息直接放行，不再进下面的拦截逻辑，防止重入
+        return CallWindowProcW(g_oldEditProc, hWnd, msg, wParam, lParam);
+    }
+
     if (msg == WM_CHAR) {
         wchar_t ch = (wchar_t)wParam;
 
-        // Enter → 自动缩进
         if (ch == L'\r') {
+            g_inEdit = true;
             HandleAutoIndentW();
+            g_inEdit = false;
+            g_needColor = true;
             return 0;
         }
-        // 括号/引号 → 自动配对
         if (ch == L'(' || ch == L'[' || ch == L'{' || ch == L'"' || ch == L'\'') {
-            if (HandleAutoPairW(ch)) return 0;
+            g_inEdit = true;
+            bool handled = HandleAutoPairW(ch);
+            g_inEdit = false;
+            if (handled) { g_needColor = true; return 0; }
         }
     }
 
     if (msg == WM_KEYDOWN) {
-        // Ctrl+Space → 补全
         if (wParam == VK_SPACE && (GetKeyState(VK_CONTROL) & 0x8000)) {
+            g_inEdit = true;
             TriggerCompletionW();
+            g_inEdit = false;
             return 0;
         }
     }
 
     LRESULT r = CallWindowProcW(g_oldEditProc, hWnd, msg, wParam, lParam);
 
-    // 光标可能移动了：让括号匹配高亮跟着刷新。
-    // 只在会动光标的消息上重绘，避免每次按键都整屏重画。
-    switch (msg) {
-    case WM_KEYUP:
-        if (wParam == VK_LEFT || wParam == VK_RIGHT || wParam == VK_UP ||
-            wParam == VK_DOWN || wParam == VK_HOME || wParam == VK_END ||
-            wParam == VK_PRIOR || wParam == VK_NEXT) {
-            InvalidateRect(hWnd, nullptr, FALSE);
+    // 输入后重新着色。放在这里（消息处理完之后）而不是 WM_CHAR 里，
+    // 避免在控件正要插入字符时改选区。
+    if (msg == WM_CHAR || msg == WM_KEYUP || msg == WM_PASTE || msg == WM_CUT) {
+        if (g_needColor) {
+            g_needColor = false;
+            ApplySyntaxColors();
         }
-        break;
-    case WM_LBUTTONUP:
-    case WM_CHAR:
         InvalidateRect(hWnd, nullptr, FALSE);
-        break;
+    }
+    if (msg == WM_KEYUP || msg == WM_LBUTTONUP) {
+        // 光标动了，行号栏的当前行高亮要跟着变
+        InvalidateRect(g_hMain, nullptr, FALSE);
     }
 
     return r;
@@ -1645,13 +1638,27 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     case WM_SIZE: {
         int w = LOWORD(lParam);
         int h = HIWORD(lParam);
-        int editH = h - TOOLBAR_H - STATUS_H - OUTPUT_H - TABBAR_H;
-        if (editH < 60) editH = 60;
-        // 编辑区：侧栏 + 行号 + 标签栏之后
+
+        // 从下往上切：状态栏 → 输出面板 → 编辑区
+        int statusY = h - STATUS_H;
+        int outputH = OUTPUT_H;
+        int minEdit = 60;
+        int avail = h - TOOLBAR_H - TABBAR_H - STATUS_H;
+        if (avail - outputH < minEdit) {
+            outputH = avail - minEdit;
+            if (outputH < 0) outputH = 0;
+        }
+        int outputY = statusY - outputH;
+        int editH = outputY - TOOLBAR_H - TABBAR_H;
+        if (editH < minEdit) editH = minEdit;
+
         int editX = SIDEBAR_W + GUTTER_W;
         int editY = TOOLBAR_H + TABBAR_H;
+
         MoveWindow(g_hEdit, editX, editY, w - editX, editH, TRUE);
-        MoveWindow(g_hOutput, 0, h - STATUS_H - OUTPUT_H, w, OUTPUT_H, TRUE);
+        // 输出面板从侧栏右边开始，不压住侧栏
+        MoveWindow(g_hOutput, SIDEBAR_W, outputY, w - SIDEBAR_W, outputH, TRUE);
+
         InvalidateRect(hWnd, nullptr, TRUE);
         return 0;
     }
@@ -1755,9 +1762,10 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         HBRUSH codeBr = CreateSolidBrush(CLR_BG);
         FillRect(memDC, &codeRc, codeBr);
         DeleteObject(codeBr);
-        DrawHighlight(memDC, codeRc);
         SelectClipRgn(memDC, nullptr);
         DeleteObject(codeClip);
+        // 行号栏由父窗口画；正文由 RichEdit 自己渲染（真彩色文字）
+        DrawGutter(memDC, codeRc);
 
         // ── 侧栏（文件树）──
         RECT sideRc = {0, TOOLBAR_H, SIDEBAR_W, rc.bottom - STATUS_H - OUTPUT_H};
@@ -1835,18 +1843,15 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         return 0;
     }
 
-    case WM_CTLCOLOREDIT: {
+    // 只读 EDIT（输出面板）发的是 WM_CTLCOLORSTATIC。编辑器是 RichEdit，
+    // 背景由 EM_SETBKGNDCOLOR 管，不走这里。
+    case WM_CTLCOLORSTATIC: {
         HDC hdc = (HDC)wParam;
-        HWND ctl = (HWND)lParam;
-        if (ctl == g_hEdit) {
-            // 文字透明：让下面的高亮层显示出来，只保留光标
-            SetTextColor(hdc, CLR_BG);
-            SetBkColor(hdc, CLR_BG);
-        } else {
-            SetTextColor(hdc, CLR_FG);
-            SetBkColor(hdc, CLR_BG);
-        }
-        return (LRESULT)GetStockObject(BLACK_BRUSH);
+        SetTextColor(hdc, CLR_FG_EDIT);
+        SetBkColor(hdc, CLR_BG_OUT);
+        static HBRUSH bgBrush = nullptr;
+        if (!bgBrush) bgBrush = CreateSolidBrush(CLR_BG_OUT);
+        return (LRESULT)bgBrush;
     }
 
     case WM_COMMAND: {
