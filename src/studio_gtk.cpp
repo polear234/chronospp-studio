@@ -1906,7 +1906,7 @@ void OnPreferences(GtkMenuItem*, gpointer) {
 //  自更新（Linux 版）
 // ══════════════════════════════════════════
 
-#define STUDIO_VERSION "1.3.0"
+#define STUDIO_VERSION "1.6.0"
 
 // 用 curl 或 wget 取 URL 内容
 std::string HttpFetch(const std::string& url) {
