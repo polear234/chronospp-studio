@@ -39,6 +39,15 @@
 #pragma comment(lib, "winhttp.lib")
 #pragma comment(lib, "urlmon.lib")
 
+// 加载自定义字体文件（.ttf/.otf）。
+// 用 AddFontResourceEx 把字体加载到当前进程，
+// 不需要安装到系统，适合用户导入自己的字体。
+bool LoadCustomFont(const std::wstring& path) {
+    if (path.empty()) return false;
+    // PRIVATE = 仅当前进程可见，不污染系统字体列表
+    return AddFontResourceExW(path.c_str(), FR_PRIVATE, 0) != 0;
+}
+
 // ── 配色 ─────────────────────────────────
 #define CLR_BG          RGB(30, 30, 30)
 #define CLR_ACTIVITY    RGB(51, 51, 51)
@@ -119,6 +128,8 @@ std::vector<int> g_errorLines;
 struct Settings {
     int lang = 0;              // 0=中文 1=英文
     int fontSize = 15;
+    std::wstring fontFamily = L"Consolas";   // 等宽字体族名
+    std::wstring customFontPath;             // 自定义字体文件路径（.ttf/.otf），留空用系统字体
     bool showLineNumbers = true;
     bool showStatusBar = true;
     bool wrapLines = false;
@@ -146,6 +157,8 @@ void SaveSettings() {
     if (!f) return;
     fwprintf(f, L"lang=%d\n", g_settings.lang);
     fwprintf(f, L"fontSize=%d\n", g_settings.fontSize);
+    fwprintf(f, L"fontFamily=%s\n", g_settings.fontFamily.c_str());
+    fwprintf(f, L"customFontPath=%s\n", g_settings.customFontPath.c_str());
     fwprintf(f, L"showLineNumbers=%d\n", g_settings.showLineNumbers ? 1 : 0);
     fwprintf(f, L"showStatusBar=%d\n", g_settings.showStatusBar ? 1 : 0);
     fwprintf(f, L"wrapLines=%d\n", g_settings.wrapLines ? 1 : 0);
@@ -167,6 +180,8 @@ void LoadSettings() {
         int v = _wtoi(l.substr(eq+1).c_str());
         if (k == L"lang") g_settings.lang = v;
         else if (k == L"fontSize") g_settings.fontSize = v;
+        else if (k == L"fontFamily") { size_t e2 = l.find_last_not_of(L"\r\n"); g_settings.fontFamily = l.substr(eq+1, e2-eq); }
+        else if (k == L"customFontPath") { size_t e2 = l.find_last_not_of(L"\r\n"); g_settings.customFontPath = l.substr(eq+1, e2-eq); }
         else if (k == L"showLineNumbers") g_settings.showLineNumbers = (v == 1);
         else if (k == L"showStatusBar") g_settings.showStatusBar = (v == 1);
         else if (k == L"wrapLines") g_settings.wrapLines = (v == 1);
@@ -618,6 +633,7 @@ INT_PTR CALLBACK PrefDlgProc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM lParam) 
     switch (msg) {
     case WM_INITDIALOG: {
         // 填充当前值
+        SetDlgItemTextW(hDlg, 2010, g_settings.fontFamily.c_str());
         SetDlgItemInt(hDlg, 2001, g_settings.fontSize, FALSE);
         SetDlgItemInt(hDlg, 2002, g_settings.tabWidth, FALSE);
         CheckDlgButton(hDlg, 2003, g_settings.wrapLines ? BST_CHECKED : BST_UNCHECKED);
@@ -629,7 +645,40 @@ INT_PTR CALLBACK PrefDlgProc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM lParam) 
     }
     case WM_COMMAND: {
         int id = LOWORD(wParam);
+        // 浏览按钮：选择自定义字体文件
+        if (id == 2011) {
+            wchar_t buf[MAX_PATH] = L"";
+            OPENFILENAMEW ofn = {};
+            ofn.lStructSize = sizeof(ofn);
+            ofn.hwndOwner = hDlg;
+            ofn.lpstrFilter = L"字体文件 (*.ttf;*.otf)\0*.ttf;*.otf\0所有文件\0*.*\0";
+            ofn.lpstrFile = buf;
+            ofn.nMaxFile = MAX_PATH;
+            ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+            if (GetOpenFileNameW(&ofn)) {
+                // 加载字体并把族名填进输入框
+                if (LoadCustomFont(buf)) {
+                    g_settings.customFontPath = buf;
+                    // 从字体文件获取族名（简单方式：用文件名去掉扩展名）
+                    std::wstring name(buf);
+                    size_t slash = name.find_last_of(L"\\/");
+                    if (slash != std::wstring::npos) name = name.substr(slash + 1);
+                    size_t dot = name.find_last_of(L'.');
+                    if (dot != std::wstring::npos) name = name.substr(0, dot);
+                    SetDlgItemTextW(hDlg, 2010, name.c_str());
+                } else {
+                    MessageBoxW(hDlg, L"字体文件加载失败", L"提示", MB_OK | MB_ICONWARNING);
+                }
+            }
+            return TRUE;
+        }
         if (id == IDOK) {
+            // 读字体族名
+            {
+                wchar_t ff[128] = L"";
+                GetDlgItemTextW(hDlg, 2010, ff, 128);
+                if (ff[0]) g_settings.fontFamily = ff;
+            }
             g_settings.fontSize = GetDlgItemInt(hDlg, 2001, nullptr, FALSE);
             g_settings.tabWidth = GetDlgItemInt(hDlg, 2002, nullptr, FALSE);
             g_settings.wrapLines = IsDlgButtonChecked(hDlg, 2003) == BST_CHECKED;
@@ -700,21 +749,24 @@ void ShowPreferences(HWND owner) {
     // 控件（单位：对话框单位）
     const DWORD WS_CHILD_VIS = WS_CHILD | WS_VISIBLE;
     b.item(0xFFFF, L"BUTTON", L"字体", 14, 12, 300, 10, WS_CHILD_VIS | SS_LEFT);
-    b.item(2001, L"EDIT", L"15", 90, 28, 50, 14, WS_CHILD_VIS | WS_BORDER | ES_NUMBER);
-    b.item(0xFFFF, L"STATIC", L"字号", 20, 30, 60, 10, WS_CHILD_VIS | SS_LEFT);
-    b.item(2002, L"EDIT", L"4", 90, 48, 50, 14, WS_CHILD_VIS | WS_BORDER | ES_NUMBER);
-    b.item(0xFFFF, L"STATIC", L"Tab 宽度", 20, 50, 60, 10, WS_CHILD_VIS | SS_LEFT);
-    b.item(2003, L"BUTTON", L"自动换行", 20, 75, 150, 12, WS_CHILD_VIS | BS_AUTOCHECKBOX);
-    b.item(2004, L"BUTTON", L"运行前自动保存", 20, 93, 150, 12, WS_CHILD_VIS | BS_AUTOCHECKBOX);
+    b.item(0xFFFF, L"STATIC", L"字体族", 20, 28, 60, 10, WS_CHILD_VIS | SS_LEFT);
+    b.item(2010, L"EDIT", L"Consolas", 90, 26, 160, 14, WS_CHILD_VIS | WS_BORDER);
+    b.item(2011, L"BUTTON", L"浏览...", 256, 26, 60, 14, WS_CHILD_VIS | BS_PUSHBUTTON);
+    b.item(0xFFFF, L"STATIC", L"字号", 20, 44, 60, 10, WS_CHILD_VIS | SS_LEFT);
+    b.item(2001, L"EDIT", L"15", 90, 42, 50, 14, WS_CHILD_VIS | WS_BORDER | ES_NUMBER);
+    b.item(2002, L"EDIT", L"4", 90, 58, 50, 14, WS_CHILD_VIS | WS_BORDER | ES_NUMBER);
+    b.item(0xFFFF, L"STATIC", L"Tab 宽度", 20, 60, 60, 10, WS_CHILD_VIS | SS_LEFT);
+    b.item(2003, L"BUTTON", L"自动换行", 20, 82, 150, 12, WS_CHILD_VIS | BS_AUTOCHECKBOX);
+    b.item(2004, L"BUTTON", L"运行前自动保存", 20, 98, 150, 12, WS_CHILD_VIS | BS_AUTOCHECKBOX);
     b.item(2005, L"BUTTON", L"显示行号", 20, 118, 150, 12, WS_CHILD_VIS | BS_AUTOCHECKBOX);
-    b.item(2006, L"BUTTON", L"显示状态栏", 20, 136, 150, 12, WS_CHILD_VIS | BS_AUTOCHECKBOX);
-    b.item(2007, L"BUTTON", L"简体中文", 20, 161, 100, 12, WS_CHILD_VIS | BS_AUTORADIOBUTTON | WS_GROUP);
-    b.item(2008, L"BUTTON", L"English", 130, 161, 100, 12, WS_CHILD_VIS | BS_AUTORADIOBUTTON);
+    b.item(2006, L"BUTTON", L"显示状态栏", 20, 134, 150, 12, WS_CHILD_VIS | BS_AUTOCHECKBOX);
+    b.item(2007, L"BUTTON", L"简体中文", 20, 156, 100, 12, WS_CHILD_VIS | BS_AUTORADIOBUTTON | WS_GROUP);
+    b.item(2008, L"BUTTON", L"English", 130, 156, 100, 12, WS_CHILD_VIS | BS_AUTORADIOBUTTON);
     b.item(IDOK, L"BUTTON", L"确定", 180, 270, 70, 20, WS_CHILD_VIS | BS_DEFPUSHBUTTON | WS_TABSTOP);
     b.item(IDCANCEL, L"BUTTON", L"取消", 256, 270, 70, 20, WS_CHILD_VIS | WS_TABSTOP);
 
     // 修正控件数
-    *(WORD*)(&b.buf[8]) = 14;
+    *(WORD*)(&b.buf[8]) = 17;
 
     g_prefResult = false;
     DialogBoxIndirectParamW(g_hInst, (LPDLGTEMPLATE)&b.buf[0], owner,
@@ -725,7 +777,8 @@ void ShowPreferences(HWND owner) {
         if (g_hFontMono) DeleteObject(g_hFontMono);
         g_hFontMono = CreateFontW(-g_settings.fontSize, 0, 0, 0, FW_NORMAL, 0, 0, 0,
             DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-            CLEARTYPE_QUALITY, FIXED_PITCH | FF_MODERN, L"Consolas");
+            CLEARTYPE_QUALITY, FIXED_PITCH | FF_MODERN,
+            g_settings.fontFamily.c_str());
         SendMessageW(g_hEdit, WM_SETFONT, (WPARAM)g_hFontMono, TRUE);
 
         // RichEdit 的外观对齐深色主题

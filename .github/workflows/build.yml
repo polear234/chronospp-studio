@@ -159,7 +159,7 @@ jobs:
           fi
           if [ "${{ matrix.arch }}" = "amd64" ]; then
             g++ -O2 src/studio_gtk.cpp -o dist/ChronosppStudio-linux-amd64 \
-              $(pkg-config --cflags --libs gtk+-3.0)
+              $(pkg-config --cflags --libs gtk+-3.0) -lfontconfig
           else
             # arm64 交叉编译：GTK 需要目标架构库，这条在 CI 上通常失败
             # 改用 GitHub 的 arm64 runner 或跳过

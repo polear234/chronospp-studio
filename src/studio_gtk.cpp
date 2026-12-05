@@ -16,6 +16,7 @@
 #include <sys/stat.h>
 #include <dirent.h>
 #include <cstring>
+#include <fontconfig/fontconfig.h>
 #include "logo_data.h"
 
 // ── 配色（VS Code Dark+）──────────────────
@@ -57,6 +58,8 @@ enum Lang { LANG_ZH = 0, LANG_EN = 1 };
 struct Settings {
     int lang = LANG_ZH;
     int fontSize = 13;
+    std::string fontFamily = "DejaVu Sans Mono";  // 等宽字体族名
+    std::string customFontPath;                     // 自定义字体文件路径
     bool showLineNumbers = true;
     bool showStatusBar = true;
     bool wrapLines = false;
@@ -141,6 +144,13 @@ bool IsType(const std::string& w) {
 }
 bool IsIdentChar(char c) {
     return (c>='a'&&c<='z')||(c>='A'&&c<='Z')||(c>='0'&&c<='9')||c=='_'||(unsigned char)c>127;
+}
+
+// 加载自定义字体文件（.ttf/.otf）到当前进程。
+// 用 fontconfig 的 AppFont 接口，不装到系统，进程退出自动释放。
+bool LoadCustomFont(const std::string& path) {
+    if (path.empty()) return false;
+    return FcConfigAppFontAddFile(nullptr, (const FcChar8*)path.c_str()) == FcTrue;
 }
 
 // ── 语法高亮 ────────────────────────────
@@ -1578,6 +1588,8 @@ void SaveSettings() {
     f << "# Chronospp Studio 设置\n";
     f << "lang=" << g_settings.lang << "\n";
     f << "fontSize=" << g_settings.fontSize << "\n";
+    f << "fontFamily=" << g_settings.fontFamily << "\n";
+    f << "customFontPath=" << g_settings.customFontPath << "\n";
     f << "showLineNumbers=" << (g_settings.showLineNumbers ? 1 : 0) << "\n";
     f << "showStatusBar=" << (g_settings.showStatusBar ? 1 : 0) << "\n";
     f << "wrapLines=" << (g_settings.wrapLines ? 1 : 0) << "\n";
@@ -1598,6 +1610,8 @@ void LoadSettings() {
         std::string v = line.substr(eq + 1);
         if (k == "lang") g_settings.lang = atoi(v.c_str());
         else if (k == "fontSize") g_settings.fontSize = atoi(v.c_str());
+        else if (k == "fontFamily") g_settings.fontFamily = v;
+        else if (k == "customFontPath") g_settings.customFontPath = v;
         else if (k == "showLineNumbers") g_settings.showLineNumbers = (v == "1");
         else if (k == "showStatusBar") g_settings.showStatusBar = (v == "1");
         else if (k == "wrapLines") g_settings.wrapLines = (v == "1");
@@ -1662,6 +1676,55 @@ void OnPreferences(GtkMenuItem*, gpointer) {
     gtk_widget_set_margin_top(box1, 8);
     gtk_widget_set_margin_bottom(box1, 8);
     gtk_container_add(GTK_CONTAINER(grp1), box1);
+
+    // 字体族选择：可输入字体名，也可浏览自定义字体文件
+    GtkWidget* rowFont = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    GtkWidget* lblFont = gtk_label_new(g_settings.lang == LANG_ZH ? "字体族" : "Font family");
+    GtkWidget* entryFont = gtk_entry_new();
+    gtk_entry_set_text(GTK_ENTRY(entryFont), g_settings.fontFamily.c_str());
+    gtk_widget_set_size_request(entryFont, 180, -1);
+    GtkWidget* btnBrowseFont = gtk_button_new_with_label(
+        g_settings.lang == LANG_ZH ? "浏览..." : "Browse...");
+    gtk_box_pack_start(GTK_BOX(rowFont), lblFont, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(rowFont), entryFont, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(rowFont), btnBrowseFont, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(box1), rowFont, FALSE, FALSE, 0);
+
+    // 浏览自定义字体文件
+    g_signal_connect(btnBrowseFont, "clicked", G_CALLBACK(+[](GtkWidget* w, gpointer data) {
+        GtkWidget* entry = (GtkWidget*)data;
+        GtkWidget* parent = gtk_widget_get_toplevel(w);
+        GtkWidget* dlg = gtk_file_chooser_dialog_new(
+            g_settings.lang == LANG_ZH ? "选择字体文件" : "Select font file",
+            GTK_WINDOW(parent),
+            GTK_FILE_CHOOSER_ACTION_OPEN,
+            g_settings.lang == LANG_ZH ? "_取消" : "_Cancel", GTK_RESPONSE_CANCEL,
+            g_settings.lang == LANG_ZH ? "_打开" : "_Open", GTK_RESPONSE_ACCEPT,
+            NULL);
+        GtkFileFilter* filt = gtk_file_filter_new();
+        gtk_file_filter_set_name(filt, "Font files (*.ttf, *.otf)");
+        gtk_file_filter_add_pattern(filt, "*.ttf");
+        gtk_file_filter_add_pattern(filt, "*.otf");
+        gtk_file_chooser_add_filter(GTK_FILE_CHOOSER(dlg), filt);
+
+        if (gtk_dialog_run(GTK_DIALOG(dlg)) == GTK_RESPONSE_ACCEPT) {
+            char* path = gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(dlg));
+            if (path) {
+                g_settings.customFontPath = path;
+                // 从文件名推断字体族名（去掉路径和扩展名）
+                std::string name(path);
+                size_t slash = name.find_last_of('/');
+                if (slash != std::string::npos) name = name.substr(slash + 1);
+                size_t dot = name.find_last_of('.');
+                if (dot != std::string::npos) name = name.substr(0, dot);
+                gtk_entry_set_text(GTK_ENTRY(entry), name.c_str());
+                // 加载字体到当前进程
+                LoadCustomFont(path);
+                g_free(path);
+            }
+        }
+        gtk_widget_destroy(dlg);
+    }), entryFont);
 
     GtkWidget* rowSize = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     GtkWidget* lblSize = gtk_label_new(g_settings.lang == LANG_ZH ? "字号" : "Size");
@@ -1814,6 +1877,10 @@ void OnPreferences(GtkMenuItem*, gpointer) {
         int resp = gtk_dialog_run(GTK_DIALOG(dlg));
         if (resp == GTK_RESPONSE_APPLY || resp == GTK_RESPONSE_OK) {
             // 读取所有控件
+            {
+                const char* ff = gtk_entry_get_text(GTK_ENTRY(entryFont));
+                if (ff && ff[0]) g_settings.fontFamily = ff;
+            }
             g_settings.fontSize = gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(spinSize));
             g_settings.tabWidth = gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(spinTab));
             g_settings.wrapLines = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(chkWrap));
@@ -2044,7 +2111,9 @@ int main(int argc, char** argv) {
     gtk_init(&argc, &argv);
 
     GtkCssProvider* css = gtk_css_provider_new();
-    const char* cssData =
+    // 字体族：用户可自定义（如 "JetBrains Mono", "Consolas", "Sarasa Mono SC"）
+    std::string fontLine = "  font-family: '" + g_settings.fontFamily + "', monospace; font-size: 13px; }";
+    std::string cssStr =
         "* { outline: none; }"
         "window { background-color: " HEX_BG "; }"
         // 工具栏
@@ -2077,7 +2146,7 @@ int main(int argc, char** argv) {
         // 编辑区
         "#editor { background-color: " HEX_BG "; }"
         "textview, textview text { background-color: " HEX_BG "; color: " HEX_FG ";"
-        "  font-family: 'DejaVu Sans Mono', monospace; font-size: 13px; }"
+        + fontLine +
         "textview { padding: 8px 0 0 0; }"
         "textview text selection { background-color: " HEX_SEL "; color: " HEX_FG_BRIGHT "; }"
         // 输出面板
@@ -2133,7 +2202,7 @@ int main(int argc, char** argv) {
         "#completionList row { padding: 3px 6px; }"
         "#completionList label { color: " HEX_FG "; font-size: 13px; }"
         "#completionList row:selected { background-color: " HEX_SEL "; }";
-    gtk_css_provider_load_from_data(css, cssData, -1, NULL);
+    gtk_css_provider_load_from_data(css, cssStr.c_str(), -1, NULL);
     gtk_style_context_add_provider_for_screen(gdk_screen_get_default(),
         GTK_STYLE_PROVIDER(css), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
 
