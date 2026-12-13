@@ -135,6 +135,8 @@ struct Settings {
     bool wrapLines = false;
     bool autoSave = false;
     int tabWidth = 4;
+    int theme = 0;             // 0=Dark+（VS Code 同款）1=浅色
+    bool firstRun = true;      // 首启向导是否还没走过
 };
 Settings g_settings;
 
@@ -157,13 +159,18 @@ void SaveSettings() {
     if (!f) return;
     fwprintf(f, L"lang=%d\n", g_settings.lang);
     fwprintf(f, L"fontSize=%d\n", g_settings.fontSize);
-    fwprintf(f, L"fontFamily=%s\n", g_settings.fontFamily.c_str());
-    fwprintf(f, L"customFontPath=%s\n", g_settings.customFontPath.c_str());
+    // 必须用 %ls（宽字符串）。MinGW 的 fwprintf 里 %s 指的是 char*，
+    // 传 wchar_t* 会按单字节读，遇到第一个 \0 就截断——
+    // 曾导致 "Consolas" 存成 "C"。glibc 把 %s 当宽字符，所以 Linux 上没暴露。
+    fwprintf(f, L"fontFamily=%ls\n", g_settings.fontFamily.c_str());
+    fwprintf(f, L"customFontPath=%ls\n", g_settings.customFontPath.c_str());
     fwprintf(f, L"showLineNumbers=%d\n", g_settings.showLineNumbers ? 1 : 0);
     fwprintf(f, L"showStatusBar=%d\n", g_settings.showStatusBar ? 1 : 0);
     fwprintf(f, L"wrapLines=%d\n", g_settings.wrapLines ? 1 : 0);
     fwprintf(f, L"autoSave=%d\n", g_settings.autoSave ? 1 : 0);
     fwprintf(f, L"tabWidth=%d\n", g_settings.tabWidth);
+    fwprintf(f, L"theme=%d\n", g_settings.theme);
+    fwprintf(f, L"firstRun=%d\n", g_settings.firstRun ? 1 : 0);
     fclose(f);
 }
 
@@ -187,6 +194,8 @@ void LoadSettings() {
         else if (k == L"wrapLines") g_settings.wrapLines = (v == 1);
         else if (k == L"autoSave") g_settings.autoSave = (v == 1);
         else if (k == L"tabWidth") g_settings.tabWidth = v;
+        else if (k == L"theme") g_settings.theme = v;
+        else if (k == L"firstRun") g_settings.firstRun = (v == 1);
     }
     fclose(f);
 }
@@ -476,6 +485,30 @@ std::wstring FindChpp() {
     return L"chpp.exe";
 }
 
+// 同上，但只返回「确实存在」的路径；不存在返回空串。
+// 给「缺 chpp 就自动下载」用，避免 FindChpp 的裸名回退掩盖缺失。
+std::wstring FindChppExisting() {
+    wchar_t self[MAX_PATH];
+    GetModuleFileNameW(nullptr, self, MAX_PATH);
+    std::wstring dir(self);
+    size_t p = dir.find_last_of(L"\\/");
+    if (p != std::wstring::npos) dir = dir.substr(0, p);
+
+    std::wstring cand = dir + L"\\chpp.exe";
+    if (GetFileAttributesW(cand.c_str()) != INVALID_FILE_ATTRIBUTES) return cand;
+    return L"";
+}
+
+// Studio 自己所在目录（下载 chpp.exe 的落地位置）
+std::wstring ExeDir() {
+    wchar_t self[MAX_PATH];
+    GetModuleFileNameW(nullptr, self, MAX_PATH);
+    std::wstring dir(self);
+    size_t p = dir.find_last_of(L"\\/");
+    if (p != std::wstring::npos) dir = dir.substr(0, p);
+    return dir;
+}
+
 // ══════════════════════════════════════════
 //  自更新
 // ══════════════════════════════════════════
@@ -625,6 +658,62 @@ bool DownloadFile(const std::wstring& url, const std::wstring& dest) {
     return SUCCEEDED(hr);
 }
 
+// ══════════════════════════════════════════
+//  GitHub 加速代理
+// ══════════════════════════════════════════
+//
+// 国内直连 github.com / raw.githubusercontent.com 经常超时。
+// 用户明确要求：版本号查 GitHub API，下载走 gh-proxy 加速。
+//
+// 策略：
+//   - API 查询（api.github.com）直连，失败再走代理
+//   - 二进制下载（github.com/.../releases/download/...）一律先走代理
+//
+// 代理只对 github 域名有意义，别把 api.github.com 以外的东西也套进去。
+static const wchar_t* kGhProxyPrefix = L"https://gh-proxy.com/";
+
+bool IsGithubUrl(const std::wstring& url) {
+    return url.find(L"https://github.com/") == 0 ||
+           url.find(L"https://raw.githubusercontent.com/") == 0 ||
+           url.find(L"https://objects.githubusercontent.com/") == 0;
+}
+
+// 给 github URL 套上加速前缀；非 github 或已带前缀的原样返回
+std::wstring WithGhProxy(const std::wstring& url) {
+    if (url.find(kGhProxyPrefix) == 0) return url;
+    if (!IsGithubUrl(url)) return url;
+    return std::wstring(kGhProxyPrefix) + url;
+}
+
+// 下载：先直连，失败再走加速。keepDirectFirst=false 时先加速（gitHub release 二进制）。
+bool DownloadFileAccel(const std::wstring& url, const std::wstring& dest,
+                       bool keepDirectFirst) {
+    if (!IsGithubUrl(url)) return DownloadFile(url, dest);
+
+    auto exists = [&]() {
+        WIN32_FILE_ATTRIBUTE_DATA fad;
+        if (!GetFileAttributesExW(dest.c_str(), GetFileExInfoStandard, &fad)) return false;
+        return (static_cast<unsigned long long>(fad.nFileSizeHigh) << 32 |
+                fad.nFileSizeLow) > 0;
+    };
+
+    std::wstring proxied = WithGhProxy(url);
+
+    if (keepDirectFirst) {
+        if (DownloadFile(url, dest) && exists()) return true;
+        DeleteFileW(dest.c_str());
+    }
+    if (DownloadFile(proxied, dest) && exists()) return true;
+    DeleteFileW(dest.c_str());
+
+    // 兜底：如果刚才没试过直连，最后再试一次
+    if (!keepDirectFirst) {
+        if (DownloadFile(url, dest) && exists()) return true;
+        DeleteFileW(dest.c_str());
+    }
+    return false;
+}
+
 // ── 设置对话框 ──────────────────────────
 // 用选项卡式对话框：编辑器 / 外观 / 语言 / 关于
 static bool g_prefResult = false;
@@ -765,8 +854,9 @@ void ShowPreferences(HWND owner) {
     b.item(IDOK, L"BUTTON", L"确定", 180, 270, 70, 20, WS_CHILD_VIS | BS_DEFPUSHBUTTON | WS_TABSTOP);
     b.item(IDCANCEL, L"BUTTON", L"取消", 256, 270, 70, 20, WS_CHILD_VIS | WS_TABSTOP);
 
-    // 修正控件数
-    *(WORD*)(&b.buf[8]) = 17;
+    // 修正控件数：必须等于上面 b.item(...) 的实际调用数（16）。
+    // 写成 17 会让 Windows 多解析一个不存在的控件，读越界到缓冲区末尾之外。
+    *(WORD*)(&b.buf[8]) = 16;
 
     g_prefResult = false;
     DialogBoxIndirectParamW(g_hInst, (LPDLGTEMPLATE)&b.buf[0], owner,
@@ -799,6 +889,155 @@ void ShowPreferences(HWND owner) {
         SendMessageW(g_hOutput, WM_SETFONT, (WPARAM)g_hFontMono, TRUE);
         InvalidateRect(owner, nullptr, TRUE);
     }
+}
+
+// ══════════════════════════════════════════
+//  首启初始化向导
+// ══════════════════════════════════════════
+//
+// 用户要求：第一次打开时引导选主题、字体、语言。
+// 走完一次就把 firstRun 写进 settings.ini，之后不再打扰。
+// 从「设置」菜单也能再次打开（当作完整设置面板用）。
+
+static bool g_wizResult = false;
+
+INT_PTR CALLBACK WizardDlgProc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+    case WM_INITDIALOG: {
+        CheckRadioButton(hDlg, 2101, 2102, g_settings.theme == 0 ? 2101 : 2102);
+        CheckRadioButton(hDlg, 2103, 2104, g_settings.lang == 0 ? 2103 : 2104);
+        SetDlgItemTextW(hDlg, 2105, g_settings.fontFamily.c_str());
+        SetDlgItemInt(hDlg, 2106, g_settings.fontSize, FALSE);
+        return TRUE;
+    }
+    case WM_COMMAND: {
+        int id = LOWORD(wParam);
+        if (id == IDOK) {
+            // 主题
+            g_settings.theme = IsDlgButtonChecked(hDlg, 2101) == BST_CHECKED ? 0 : 1;
+            // 语言
+            g_settings.lang = IsDlgButtonChecked(hDlg, 2103) == BST_CHECKED ? 0 : 1;
+            // 字体族
+            wchar_t buf[128] = L"";
+            GetDlgItemTextW(hDlg, 2105, buf, 128);
+            if (buf[0]) g_settings.fontFamily = buf;
+            // 字号（夹到合理范围，防呆）
+            BOOL okc = FALSE;
+            int fs = (int)GetDlgItemInt(hDlg, 2106, &okc, FALSE);
+            if (okc && fs >= 8 && fs <= 72) g_settings.fontSize = fs;
+
+            g_settings.firstRun = false;
+            SaveSettings();
+            g_wizResult = true;
+            EndDialog(hDlg, IDOK);
+            return TRUE;
+        }
+        if (id == IDCANCEL) {
+            // 取消也视为「不再提示」，否则每次启动都弹
+            if (g_settings.firstRun) {
+                g_settings.firstRun = false;
+                SaveSettings();
+            }
+            EndDialog(hDlg, IDCANCEL);
+            return TRUE;
+        }
+        break;
+    }
+    }
+    return FALSE;
+}
+
+// 显示首启向导。返回 true 表示用户点了确定（设置已改）。
+bool ShowFirstRunWizard(HWND owner, bool isFirstRun) {
+    struct Builder {
+        std::vector<BYTE> buf;
+        void align() { while (buf.size() % 4) buf.push_back(0); }
+        void word(WORD w) { buf.push_back(w & 0xFF); buf.push_back(w >> 8); }
+        void dword(DWORD d) {
+            for (int i = 0; i < 4; i++) buf.push_back((d >> (i * 8)) & 0xFF);
+        }
+        void wstr(const wchar_t* s) {
+            if (!s) { word(0); return; }
+            while (*s) { word((WORD)*s); s++; }
+            word(0);
+        }
+        void item(int id, const wchar_t* cls, const wchar_t* text,
+                  short x, short y, short cx, short cy, DWORD style) {
+            align();
+            dword(style);
+            dword(0);
+            short sx = x, sy = y, scx = cx, scy = cy;
+            buf.insert(buf.end(), (BYTE*)&sx, (BYTE*)&sx + 2);
+            buf.insert(buf.end(), (BYTE*)&sy, (BYTE*)&sy + 2);
+            buf.insert(buf.end(), (BYTE*)&scx, (BYTE*)&scx + 2);
+            buf.insert(buf.end(), (BYTE*)&scy, (BYTE*)&scy + 2);
+            word((WORD)id);
+            wstr(cls);
+            wstr(text);
+            word(0);
+        }
+    } b;
+
+    b.align();
+    DWORD style = DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_SETFONT;
+    b.dword(style);
+    b.dword(0);
+    b.word(14);       // 控件数（必须与下面 b.item(...) 的调用次数一致，
+                      // 不一致会导致对话框控件错位或截断）
+    b.word(0); b.word(0); b.word(300); b.word(210);
+    b.wstr(nullptr);
+    b.wstr(nullptr);
+    b.wstr(isFirstRun ? L"欢迎使用 Chronospp Studio" : L"外观与语言");
+    b.word(9);
+    b.wstr(L"Microsoft YaHei UI");
+
+    const DWORD WS_CHILD_VIS = WS_CHILD | WS_VISIBLE;
+
+    // 欢迎语
+    b.item(0xFFFF, L"STATIC",
+           isFirstRun ? L"第一次使用，先设一下外观和语言吧。" : L"调整外观与语言。",
+           16, 12, 268, 12, WS_CHILD_VIS | SS_LEFT);
+
+    // 主题
+    b.item(0xFFFF, L"STATIC", L"主题", 16, 36, 60, 10, WS_CHILD_VIS | SS_LEFT);
+    b.item(2101, L"BUTTON", L"深色（Dark+，推荐）", 80, 34, 190, 12,
+           WS_CHILD_VIS | BS_AUTORADIOBUTTON | WS_GROUP | WS_TABSTOP);
+    b.item(2102, L"BUTTON", L"浅色", 80, 50, 190, 12,
+           WS_CHILD_VIS | BS_AUTORADIOBUTTON | WS_TABSTOP);
+
+    // 字体
+    b.item(0xFFFF, L"STATIC", L"字体", 16, 76, 60, 10, WS_CHILD_VIS | SS_LEFT);
+    b.item(2105, L"EDIT", L"Consolas", 80, 74, 140, 14,
+           WS_CHILD_VIS | WS_BORDER | WS_TABSTOP);
+    b.item(0xFFFF, L"STATIC", L"字号", 232, 76, 28, 10, WS_CHILD_VIS | SS_LEFT);
+    b.item(2106, L"EDIT", L"15", 258, 74, 30, 14,
+           WS_CHILD_VIS | WS_BORDER | ES_NUMBER | WS_TABSTOP);
+    b.item(0xFFFF, L"STATIC",
+           L"等宽字体更好读。常用的：Consolas / Cascadia Mono / JetBrains Mono。",
+           80, 92, 210, 20, WS_CHILD_VIS | SS_LEFT);
+
+    // 语言
+    b.item(0xFFFF, L"STATIC", L"语言", 16, 120, 60, 10, WS_CHILD_VIS | SS_LEFT);
+    b.item(2103, L"BUTTON", L"简体中文", 80, 118, 100, 12,
+           WS_CHILD_VIS | BS_AUTORADIOBUTTON | WS_GROUP | WS_TABSTOP);
+    b.item(2104, L"BUTTON", L"English", 190, 118, 100, 12,
+           WS_CHILD_VIS | BS_AUTORADIOBUTTON | WS_TABSTOP);
+
+    // 提示
+    b.item(0xFFFF, L"STATIC",
+           isFirstRun ? L"如果同目录没有 chpp.exe，运行时会自动下载。" : L"",
+           16, 146, 268, 12, WS_CHILD_VIS | SS_LEFT);
+
+    // 按钮
+    b.item(IDOK, L"BUTTON", isFirstRun ? L"开始使用" : L"确定",
+           152, 176, 66, 22, WS_CHILD_VIS | BS_DEFPUSHBUTTON | WS_TABSTOP);
+    b.item(IDCANCEL, L"BUTTON", isFirstRun ? L"用默认" : L"取消",
+           224, 176, 60, 22, WS_CHILD_VIS | WS_TABSTOP);
+
+    g_wizResult = false;
+    DialogBoxIndirectParamW(g_hInst, (LPDLGTEMPLATE)&b.buf[0], owner,
+                            WizardDlgProc, 0);
+    return g_wizResult;
 }
 
 // 检查更新（异步友好版：同步执行，但显示进度）
@@ -867,7 +1106,7 @@ void DoCheckUpdate() {
     std::wstring tmpFile = std::wstring(tmpDir) + L"ChronosppStudio-new.exe";
 
     AppendOutput(L"  正在下载…");
-    if (!DownloadFile(downloadUrl, tmpFile)) {
+    if (!DownloadFileAccel(downloadUrl, tmpFile, /*keepDirectFirst=*/false)) {
         AppendOutput(L"[错误] 下载失败");
         MessageBoxW(g_hMain, L"下载失败，请检查网络。", L"更新", MB_ICONERROR);
         return;
@@ -908,6 +1147,123 @@ void DoCheckUpdate() {
     // 启动脚本并退出
     ShellExecuteW(nullptr, L"open", batPath.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
     PostMessageW(g_hMain, WM_CLOSE, 0, 0);
+}
+
+// ══════════════════════════════════════════
+//  缺 chpp.exe 时自动下载
+// ══════════════════════════════════════════
+//
+// 用户要求：版本号查 GitHub API，下载走 gh-proxy 加速。
+// 流程：
+//   1. 查 chronospp 主仓库 releases/latest 拿 tag
+//   2. 拼出 chpp-<ver>-windows-amd64.exe（arm64 机器自动换）
+//   3. 走加速下载到 Studio 同目录
+
+#define CHPP_API_URL   L"https://api.github.com/repos/polear234/chronospp/releases/latest"
+
+// 本机是不是 arm64
+bool IsArm64() {
+    SYSTEM_INFO si;
+    GetNativeSystemInfo(&si);
+    return si.wProcessorArchitecture == PROCESSOR_ARCHITECTURE_ARM64;
+}
+
+// 查主仓库最新版本，返回形如 "v2.3.0"；失败返回空串。
+// 先直连 API，失败再走加速。
+std::wstring FetchChppLatestTag() {
+    bool ok = false;
+    std::wstring json = HttpGet(CHPP_API_URL, ok);
+    if (!ok || json.empty()) {
+        json = HttpGet(WithGhProxy(CHPP_API_URL), ok);
+    }
+    if (!ok || json.empty()) return L"";
+
+    std::wstring tag = JsonString(json, L"tag_name");
+    // 去掉可能的引号残留
+    while (!tag.empty() && (tag.front() == L'"' || tag.front() == L' ')) tag.erase(tag.begin());
+    while (!tag.empty() && (tag.back() == L'"' || tag.back() == L' ')) tag.pop_back();
+    return tag;
+}
+
+// 把 "v2.3.0" 转成 "2.3.0"
+std::wstring StripV(const std::wstring& tag) {
+    if (!tag.empty() && (tag[0] == L'v' || tag[0] == L'V')) return tag.substr(1);
+    return tag;
+}
+
+// 确保 chpp.exe 存在；缺了就下载。成功返回完整路径，失败返回空串。
+// quiet=true 时不弹成功提示（启动时自动调用用）。
+std::wstring EnsureChpp(bool quiet) {
+    std::wstring existing = FindChppExisting();
+    if (!existing.empty()) return existing;
+
+    AppendOutput(L"");
+    AppendOutput(L"> 未找到 chpp.exe，正在自动获取…");
+
+    std::wstring tag = FetchChppLatestTag();
+    if (tag.empty()) {
+        AppendOutput(L"[错误] 无法查询版本（GitHub API 不可达）");
+        if (!quiet) {
+            MessageBoxW(g_hMain,
+                L"找不到 chpp.exe，且无法连接 GitHub 查询版本。\n\n"
+                L"请手动下载后放到 Studio 同目录：\n"
+                L"https://github.com/polear234/chronospp/releases",
+                L"缺少 chpp.exe", MB_ICONWARNING);
+        }
+        return L"";
+    }
+
+    std::wstring ver = StripV(tag);
+    std::wstring arch = IsArm64() ? L"arm64" : L"amd64";
+    // 产物命名规则（见 chronospp README §9.6）：chpp-windows-<arch>.exe
+    // 注意**不带版本号**，版本号只出现在 URL 的 tag 段。
+    // 曾经写成 chpp-<ver>-windows-<arch>.exe，导致 404。
+    std::wstring name = L"chpp-windows-" + arch + L".exe";
+    std::wstring url = L"https://github.com/polear234/chronospp/releases/download/"
+                       + tag + L"/" + name;
+
+    std::wstring dest = ExeDir() + L"\\chpp.exe";
+    AppendOutput(L"  版本: " + tag + L"  架构: " + arch);
+    AppendOutput(L"  正在下载（走加速）…");
+
+    // release 二进制优先走加速
+    bool ok = DownloadFileAccel(url, dest, /*keepDirectFirst=*/false);
+    if (!ok) {
+        AppendOutput(L"[错误] 下载失败");
+        if (!quiet) {
+            MessageBoxW(g_hMain,
+                (L"下载 chpp.exe 失败。\n\n请手动下载：\n" + url).c_str(),
+                L"下载失败", MB_ICONERROR);
+        }
+        return L"";
+    }
+
+    // 校验确实是 PE 文件（前两字节 "MZ"），防止代理返回错误页被当成 exe
+    HANDLE h = CreateFileW(dest.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                           OPEN_EXISTING, 0, nullptr);
+    if (h != INVALID_HANDLE_VALUE) {
+        char mz[2] = {0, 0};
+        DWORD read = 0;
+        ReadFile(h, mz, 2, &read, nullptr);
+        CloseHandle(h);
+        if (!(read == 2 && mz[0] == 'M' && mz[1] == 'Z')) {
+            DeleteFileW(dest.c_str());
+            AppendOutput(L"[错误] 下载内容不是有效的 exe（可能被代理拦截）");
+            if (!quiet) {
+                std::wstring msg = L"下载到的文件不是有效的 exe，已删除。\n\n请手动下载：\n" + url;
+                MessageBoxW(g_hMain, msg.c_str(), L"下载失败", MB_ICONERROR);
+            }
+            return L"";
+        }
+    }
+
+    AppendOutput(L"  已保存到: " + dest);
+    if (!quiet) {
+        MessageBoxW(g_hMain,
+            (L"chpp.exe 已下载（" + tag + L"）。").c_str(),
+            L"完成", MB_ICONINFORMATION);
+    }
+    return dest;
 }
 
 void RunCapture(const std::wstring& cmdline) {
@@ -1074,7 +1430,13 @@ void DoDebug() {
     si.hStdError = childOutWr;
     PROCESS_INFORMATION pi = {};
 
-    std::wstring cmd = L"\"" + FindChpp() + L"\" run --debug \"" + g_filePath + L"\"";
+    std::wstring dbgChpp = EnsureChpp(false);
+    if (dbgChpp.empty()) {
+        DbgStop();
+        AppendOutput(L"[错误] 缺少 chpp.exe，且自动获取失败");
+        return;
+    }
+    std::wstring cmd = L"\"" + dbgChpp + L"\" run --debug \"" + g_filePath + L"\"";
     BOOL ok = CreateProcessW(nullptr, &cmd[0], nullptr, nullptr, TRUE,
                              CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
     CloseHandle(childInRd);
@@ -1110,7 +1472,12 @@ void DoRun() {
     if (g_dirty) SaveTextFile(g_filePath, GetEditText());
     AppendOutput(L"");
     AppendOutput(L"> 运行 " + g_filePath);
-    RunCapture(L"\"" + FindChpp() + L"\" run \"" + g_filePath + L"\"");
+    std::wstring chpp = EnsureChpp(false);
+    if (chpp.empty()) {
+        AppendOutput(L"[错误] 缺少 chpp.exe，且自动获取失败");
+        return;
+    }
+    RunCapture(L"\"" + chpp + L"\" run \"" + g_filePath + L"\"");
 }
 
 void DoBuild() {
@@ -1130,7 +1497,12 @@ void DoBuild() {
 
     AppendOutput(L"");
     AppendOutput(L"> 编译 " + g_filePath);
-    RunCapture(L"\"" + FindChpp() + L"\" build \"" + g_filePath + L"\" -o \"" + exePath + L"\"");
+    std::wstring bchpp = EnsureChpp(false);
+    if (bchpp.empty()) {
+        AppendOutput(L"[错误] 缺少 chpp.exe，且自动获取失败");
+        return;
+    }
+    RunCapture(L"\"" + bchpp + L"\" build \"" + g_filePath + L"\" -o \"" + exePath + L"\"");
     AppendOutput(L"产物: " + exePath);
 }
 
@@ -2172,6 +2544,20 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) 
     ShowWindow(g_hMain, nCmdShow);
     UpdateWindow(g_hMain);
     SetFocus(g_hEdit);
+
+    // 首启向导：只在第一次打开时弹，走完写进 settings.ini
+    if (g_settings.firstRun) {
+        ShowFirstRunWizard(g_hMain, /*isFirstRun=*/true);
+        // 应用向导里选的字体
+        if (g_hFontMono) DeleteObject(g_hFontMono);
+        g_hFontMono = CreateFontW(-g_settings.fontSize, 0, 0, 0, FW_NORMAL, 0, 0, 0,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY, FIXED_PITCH | FF_MODERN,
+            g_settings.fontFamily.c_str());
+        SendMessageW(g_hEdit, WM_SETFONT, (WPARAM)g_hFontMono, TRUE);
+        SendMessageW(g_hOutput, WM_SETFONT, (WPARAM)g_hFontMono, TRUE);
+        UpdateTitle();
+    }
 
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0)) {
