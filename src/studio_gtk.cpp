@@ -19,6 +19,16 @@
 #include <fontconfig/fontconfig.h>
 #include "logo_data.h"
 
+// ── 跨平台：Windows 上没有 /proc/self/exe 和 SIGTERM ──
+#ifdef _WIN32
+  #include <windows.h>
+  #ifndef X_OK
+    #define X_OK 1
+  #endif
+#else
+  #include <csignal>
+#endif
+
 // ── 配色（VS Code Dark+）──────────────────
 #define HEX_BG          "#1E1E1E"
 #define HEX_SIDEBAR     "#252526"
@@ -65,6 +75,8 @@ struct Settings {
     bool wrapLines = false;
     bool autoSave = false;
     int tabWidth = 4;
+    int  theme = 0;          // 0=Dark+（VS Code 同款）1=浅色
+    bool firstRun = true;    // 首启向导是否还没走过
 };
 static Settings g_settings;
 
@@ -1210,20 +1222,36 @@ void AppendOutputWithLine(const std::string& line, int srcLine) {
 }
 
 // ── 运行 / 编译 ─────────────────────────
-std::string FindChpp() {
-    char exePath[4096];
-    ssize_t len = readlink("/proc/self/exe", exePath, sizeof(exePath)-1);
-    if (len > 0) {
-        exePath[len] = 0;
-        std::string dir(exePath);
-        size_t p = dir.find_last_of('/');
-        if (p != std::string::npos) dir = dir.substr(0, p);
-        std::string cand = dir + "/chpp";
-        if (access(cand.c_str(), X_OK) == 0) return cand;
-    }
-    return "chpp";
+// 取当前可执行文件所在目录（跨平台）
+static std::string ExeDir() {
+#ifdef _WIN32
+    char buf[MAX_PATH];
+    DWORD n = GetModuleFileNameA(nullptr, buf, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) return "";
+    std::string dir(buf, n);
+    size_t p = dir.find_last_of("\\/");
+    return (p == std::string::npos) ? "" : dir.substr(0, p);
+#else
+    char buf[4096];
+    ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+    if (n <= 0) return "";
+    buf[n] = 0;
+    std::string dir(buf);
+    size_t p = dir.find_last_of('/');
+    return (p == std::string::npos) ? "" : dir.substr(0, p);
+#endif
 }
 
+// 文件是否可执行（Windows 只看存不存在，扩展名已隐含可执行）
+static bool IsExecutable(const std::string& path) {
+#ifdef _WIN32
+    return access(path.c_str(), 0) == 0;
+#else
+    return access(path.c_str(), X_OK) == 0;
+#endif
+}
+
+// 执行命令并收集输出（供 EnsureChpp / 运行 / 编译共用）
 std::string RunCapture(const std::string& cmd) {
     std::string result;
     FILE* pipe = popen((cmd + " 2>&1").c_str(), "r");
@@ -1232,6 +1260,150 @@ std::string RunCapture(const std::string& cmd) {
     while (fgets(buf, sizeof(buf), pipe)) result += buf;
     pclose(pipe);
     return result;
+}
+
+std::string FindChpp() {
+    std::string dir = ExeDir();
+#ifdef _WIN32
+    const char* names[] = { "chpp.exe", "chpp" };
+#else
+    const char* names[] = { "chpp", "chpp.exe" };
+#endif
+    if (!dir.empty()) {
+        for (const char* nm : names) {
+            std::string cand = dir + "/" + nm;
+            if (IsExecutable(cand)) return cand;
+        }
+    }
+#ifdef _WIN32
+    return "chpp.exe";
+#else
+    return "chpp";
+#endif
+}
+
+// ── 自动下载 chpp（同目录没有时）────────────
+// 版本号查 GitHub API，下载走 gh-proxy 加速。
+static const char* kGhProxyPrefix = "https://gh-proxy.com/";
+
+// 取远端最新 tag（失败返回空）
+static std::string FetchLatestChppTag() {
+    std::string cmd =
+        "curl -sSL --max-time 15 -H 'User-Agent: ChronosppStudio' "
+        "-H 'Accept: application/vnd.github+json' "
+        "'https://api.github.com/repos/polear234/chronospp/releases/latest' 2>/dev/null";
+    std::string json = RunCapture(cmd);
+    if (json.empty()) {
+        std::string cmd2 =
+            "wget -q -O - --timeout=15 "
+            "'https://api.github.com/repos/polear234/chronospp/releases/latest' 2>/dev/null";
+        json = RunCapture(cmd2);
+    }
+    if (json.empty()) return "";
+    // 抠 "tag_name":"v2.4.0"
+    size_t p = json.find("\"tag_name\"");
+    if (p == std::string::npos) return "";
+    p = json.find(':', p);
+    if (p == std::string::npos) return "";
+    p = json.find('"', p);
+    if (p == std::string::npos) return "";
+    size_t e = json.find('"', p + 1);
+    if (e == std::string::npos) return "";
+    return json.substr(p + 1, e - p - 1);
+}
+
+// 下载 chpp 到指定目录；返回落盘路径，失败返回空
+static std::string DownloadChpp(const std::string& dir, const std::string& tag,
+                                bool quiet) {
+#ifdef _WIN32
+    const char* fname = "chpp.exe";
+    const char* asset = "chpp-windows-amd64.exe";
+#else
+    const char* fname = "chpp";
+    const char* asset = "chpp-linux-amd64";
+#endif
+    std::string ver = tag;
+    if (!ver.empty() && ver[0] == 'v') ver = ver.substr(1);
+    if (ver.empty()) ver = "latest";
+
+    std::string out = dir + "/" + fname;
+    std::string tmp = out + ".part";
+
+    // 直链（带 gh-proxy 加速）
+    std::string raw =
+        "https://github.com/polear234/chronospp/releases/download/v" + ver +
+        "/" + asset;
+    std::string url = std::string(kGhProxyPrefix) + raw;
+
+    if (!quiet) AppendOutput("  下载 chpp v" + ver + " …");
+
+    std::string cmd =
+        "curl -L --max-time 180 -H 'User-Agent: ChronosppStudio' -o \"" + tmp +
+        "\" \"" + url + "\" 2>/dev/null";
+    RunCapture(cmd);
+
+    // curl 失败则回退 wget
+    struct stat st;
+    if (stat(tmp.c_str(), &st) != 0 || st.st_size < 100000) {
+        if (!quiet) AppendOutput("  curl 失败，改用 wget 重试…");
+        std::string cmd2 = "wget -q -O \"" + tmp + "\" --timeout=180 \"" + url + "\" 2>/dev/null";
+        RunCapture(cmd2);
+    }
+
+    if (stat(tmp.c_str(), &st) != 0 || st.st_size < 100000) {
+        remove(tmp.c_str());
+        if (!quiet) AppendOutput("  [错误] 下载失败（网络或代理不可用）");
+        return "";
+    }
+
+    // 校验可执行文件头（Windows 要 MZ，Linux 要 ELF 的 0x7F 'E' 'L' 'F'）
+    FILE* f = fopen(tmp.c_str(), "rb");
+    if (!f) { remove(tmp.c_str()); return ""; }
+    unsigned char hdr[4] = {0, 0, 0, 0};
+    size_t rd = fread(hdr, 1, 4, f);
+    fclose(f);
+    bool ok = false;
+#ifdef _WIN32
+    ok = (rd >= 2 && hdr[0] == 'M' && hdr[1] == 'Z');
+#else
+    ok = (rd >= 4 && hdr[0] == 0x7F && hdr[1] == 'E' && hdr[2] == 'L' && hdr[3] == 'F');
+#endif
+    if (!ok) {
+        remove(tmp.c_str());
+        if (!quiet) AppendOutput("  [错误] 下载内容不是有效的可执行文件");
+        return "";
+    }
+
+    remove(out.c_str());
+    if (rename(tmp.c_str(), out.c_str()) != 0) {
+        remove(tmp.c_str());
+        return "";
+    }
+#ifndef _WIN32
+    chmod(out.c_str(), 0755);
+#endif
+    if (!quiet) AppendOutput("  ✓ chpp 已就绪: " + out);
+    return out;
+}
+
+// 确保 chpp 可用：先找同目录，没有就自动下载
+std::string EnsureChpp(bool quiet) {
+    std::string found = FindChpp();
+    std::string dir = ExeDir();
+    if (dir.empty()) dir = ".";
+
+    // 找到且确实存在 -> 直接用
+    if (IsExecutable(found) || found.find('/') != std::string::npos) {
+        struct stat st;
+        if (stat(found.c_str(), &st) == 0) return found;
+    }
+
+    if (!quiet) AppendOutput("> 未找到 chpp，尝试自动下载…");
+    std::string tag = FetchLatestChppTag();
+    if (tag.empty() && !quiet) AppendOutput("  [警告] 查不到最新版本，尝试 latest 直链");
+    std::string got = DownloadChpp(dir, tag, quiet);
+    if (!got.empty()) return got;
+    return found;
 }
 
 void DoRun() {
@@ -1245,7 +1417,7 @@ void DoRun() {
     if (g_dirty) SaveTextFile(g_filePath, GetText());
     AppendOutput("");
     AppendOutput("> 运行 " + g_filePath);
-    std::string out = RunCapture("\"" + FindChpp() + "\" run \"" + g_filePath + "\"");
+    std::string out = RunCapture("\"" + EnsureChpp(false) + "\" run \"" + g_filePath + "\"");
     if (!out.empty()) {
         // 逐行追加，让错误行能点击跳转
         std::istringstream iss(out);
@@ -1272,7 +1444,7 @@ void DoBuild() {
         exePath = exePath.substr(0, dot);
     AppendOutput("");
     AppendOutput("> 编译 " + g_filePath);
-    std::string out = RunCapture("\"" + FindChpp() + "\" build \"" + g_filePath + "\" -o \"" + exePath + "\"");
+    std::string out = RunCapture("\"" + EnsureChpp(false) + "\" build \"" + g_filePath + "\" -o \"" + exePath + "\"");
     if (!out.empty()) {
         std::istringstream iss(out);
         std::string ln;
@@ -1293,10 +1465,22 @@ void DoBuild() {
 
 GIOChannel* g_dbgOut = nullptr;
 int         g_dbgInFd = -1;
-GPid        g_dbgPid = 0;
+GPid        g_dbgPid = nullptr;
 GtkWidget*  g_dbgBar = nullptr;    // 调试工具条
 bool        g_dbgActive = false;
 std::string g_dbgBuf;              // 累积输出，识别完整行
+
+// 结束调试子进程（跨平台：Windows 上 GPid 是 HANDLE，Linux 上是 pid_t）
+static void KillDbgChild() {
+    if (!g_dbgPid) return;
+#ifdef _WIN32
+    TerminateProcess(g_dbgPid, 0);
+#else
+    kill((pid_t)(intptr_t)g_dbgPid, SIGTERM);
+#endif
+    g_spawn_close_pid(g_dbgPid);
+    g_dbgPid = nullptr;
+}
 
 void DbgAppend(const std::string& text) {
     if (text.empty()) return;
@@ -1326,11 +1510,7 @@ void DbgStop() {
         g_io_channel_unref(g_dbgOut);
         g_dbgOut = nullptr;
     }
-    if (g_dbgPid > 0) {
-        kill(g_dbgPid, SIGTERM);
-        g_spawn_close_pid(g_dbgPid);
-        g_dbgPid = 0;
-    }
+    KillDbgChild();
     g_dbgActive = false;
     g_dbgBuf.clear();
     if (g_dbgBar) gtk_widget_set_sensitive(g_dbgBar, FALSE);
@@ -1373,7 +1553,7 @@ void DoDebug() {
     // 简化方案：调试时默认从第一行单步，也不预设断点——断点可以通过工具栏的
     // 「断点」按钮在当前行切换，保存在内存里。
 
-    std::string chpp = FindChpp();
+    std::string chpp = EnsureChpp(false);
     gchar* argv[] = {
         (gchar*)chpp.c_str(),
         (gchar*)"run",
@@ -1595,6 +1775,8 @@ void SaveSettings() {
     f << "wrapLines=" << (g_settings.wrapLines ? 1 : 0) << "\n";
     f << "autoSave=" << (g_settings.autoSave ? 1 : 0) << "\n";
     f << "tabWidth=" << g_settings.tabWidth << "\n";
+    f << "theme=" << g_settings.theme << "\n";
+    f << "firstRun=" << (g_settings.firstRun ? 1 : 0) << "\n";
 }
 
 // 读取设置
@@ -1617,6 +1799,8 @@ void LoadSettings() {
         else if (k == "wrapLines") g_settings.wrapLines = (v == "1");
         else if (k == "autoSave") g_settings.autoSave = (v == "1");
         else if (k == "tabWidth") g_settings.tabWidth = atoi(v.c_str());
+        else if (k == "theme") g_settings.theme = atoi(v.c_str());
+        else if (k == "firstRun") g_settings.firstRun = (v == "1");
     }
     g_lang = g_settings.lang;
     g_fontSize = g_settings.fontSize;
@@ -1669,13 +1853,13 @@ void OnPreferences(GtkMenuItem*, gpointer) {
     gtk_widget_set_margin_top(pageEditor, 12);
     gtk_widget_set_margin_bottom(pageEditor, 12);
 
-    GtkWidget* grp1 = gtk_frame_new(g_settings.lang == LANG_ZH ? "字体" : "Font");
+    GtkWidget* frameFont = gtk_frame_new(g_settings.lang == LANG_ZH ? "字体" : "Font");
     GtkWidget* box1 = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
     gtk_widget_set_margin_start(box1, 12);
     gtk_widget_set_margin_end(box1, 12);
     gtk_widget_set_margin_top(box1, 8);
     gtk_widget_set_margin_bottom(box1, 8);
-    gtk_container_add(GTK_CONTAINER(grp1), box1);
+    gtk_container_add(GTK_CONTAINER(frameFont), box1);
 
     // 字体族选择：可输入字体名，也可浏览自定义字体文件
     GtkWidget* rowFont = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
@@ -1744,15 +1928,15 @@ void OnPreferences(GtkMenuItem*, gpointer) {
     gtk_box_pack_start(GTK_BOX(rowTab), spinTab, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(box1), rowTab, FALSE, FALSE, 0);
 
-    gtk_box_pack_start(GTK_BOX(pageEditor), grp1, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(pageEditor), frameFont, FALSE, FALSE, 0);
 
-    GtkWidget* grp2 = gtk_frame_new(g_settings.lang == LANG_ZH ? "编辑" : "Editing");
+    GtkWidget* frameEdit = gtk_frame_new(g_settings.lang == LANG_ZH ? "编辑" : "Editing");
     GtkWidget* box2 = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
     gtk_widget_set_margin_start(box2, 12);
     gtk_widget_set_margin_end(box2, 12);
     gtk_widget_set_margin_top(box2, 8);
     gtk_widget_set_margin_bottom(box2, 8);
-    gtk_container_add(GTK_CONTAINER(grp2), box2);
+    gtk_container_add(GTK_CONTAINER(frameEdit), box2);
 
     GtkWidget* chkWrap = gtk_check_button_new_with_label(
         g_settings.lang == LANG_ZH ? "自动换行" : "Word wrap");
@@ -1764,7 +1948,7 @@ void OnPreferences(GtkMenuItem*, gpointer) {
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(chkAuto), g_settings.autoSave);
     gtk_box_pack_start(GTK_BOX(box2), chkAuto, FALSE, FALSE, 0);
 
-    gtk_box_pack_start(GTK_BOX(pageEditor), grp2, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(pageEditor), frameEdit, FALSE, FALSE, 0);
     gtk_notebook_append_page(GTK_NOTEBOOK(notebook), pageEditor,
         gtk_label_new(g_settings.lang == LANG_ZH ? "编辑器" : "Editor"));
 
@@ -1775,13 +1959,13 @@ void OnPreferences(GtkMenuItem*, gpointer) {
     gtk_widget_set_margin_top(pageView, 12);
     gtk_widget_set_margin_bottom(pageView, 12);
 
-    GtkWidget* grp3 = gtk_frame_new(g_settings.lang == LANG_ZH ? "显示" : "Display");
+    GtkWidget* frameView = gtk_frame_new(g_settings.lang == LANG_ZH ? "显示" : "Display");
     GtkWidget* box3 = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
     gtk_widget_set_margin_start(box3, 12);
     gtk_widget_set_margin_end(box3, 12);
     gtk_widget_set_margin_top(box3, 8);
     gtk_widget_set_margin_bottom(box3, 8);
-    gtk_container_add(GTK_CONTAINER(grp3), box3);
+    gtk_container_add(GTK_CONTAINER(frameView), box3);
 
     GtkWidget* chkLines = gtk_check_button_new_with_label(
         g_settings.lang == LANG_ZH ? "显示行号" : "Show line numbers");
@@ -1793,7 +1977,7 @@ void OnPreferences(GtkMenuItem*, gpointer) {
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(chkStatus), g_settings.showStatusBar);
     gtk_box_pack_start(GTK_BOX(box3), chkStatus, FALSE, FALSE, 0);
 
-    gtk_box_pack_start(GTK_BOX(pageView), grp3, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(pageView), frameView, FALSE, FALSE, 0);
     gtk_notebook_append_page(GTK_NOTEBOOK(notebook), pageView,
         gtk_label_new(g_settings.lang == LANG_ZH ? "外观" : "Appearance"));
 
@@ -2107,6 +2291,75 @@ gboolean OnKey(GtkWidget*, GdkEventKey* ev, gpointer) {
 }
 
 // ── 主函数 ──────────────────────────────
+// ── 首启向导 ─────────────────────────────
+// 第一次运行时问一次外观和语言，选完写盘，之后不再弹。
+static void ShowFirstRunWizard() {
+    GtkWidget* dlg = gtk_dialog_new_with_buttons(
+        "欢迎使用 Chronospp Studio",
+        GTK_WINDOW(g_window),
+        (GtkDialogFlags)(GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT),
+        "开始使用", GTK_RESPONSE_ACCEPT,
+        "用默认",   GTK_RESPONSE_REJECT,
+        nullptr);
+    gtk_window_set_default_size(GTK_WINDOW(dlg), 420, -1);
+
+    GtkWidget* area = gtk_dialog_get_content_area(GTK_DIALOG(dlg));
+    GtkWidget* box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+    gtk_container_set_border_width(GTK_CONTAINER(box), 18);
+    gtk_container_add(GTK_CONTAINER(area), box);
+
+    GtkWidget* title = gtk_label_new(nullptr);
+    gtk_label_set_markup(GTK_LABEL(title),
+        "<span size='large' weight='bold'>第一次使用，先设一下外观和语言吧。</span>");
+    gtk_label_set_xalign(GTK_LABEL(title), 0.0f);
+    gtk_box_pack_start(GTK_BOX(box), title, FALSE, FALSE, 0);
+
+    GtkWidget* hint = gtk_label_new(nullptr);
+    gtk_label_set_markup(GTK_LABEL(hint),
+        "<span size='small' foreground='#888888'>如果同目录没有 chpp，运行时会自动下载。</span>");
+    gtk_label_set_xalign(GTK_LABEL(hint), 0.0f);
+    gtk_box_pack_start(GTK_BOX(box), hint, FALSE, FALSE, 0);
+
+    // 主题
+    GtkWidget* themeLabel = gtk_label_new("外观");
+    gtk_label_set_xalign(GTK_LABEL(themeLabel), 0.0f);
+    gtk_box_pack_start(GTK_BOX(box), themeLabel, FALSE, FALSE, 4);
+
+    GtkWidget* rbDark = gtk_radio_button_new_with_label(nullptr, "Dark+（VS Code 同款）");
+    GtkWidget* rbLight = gtk_radio_button_new_with_label_from_widget(
+        GTK_RADIO_BUTTON(rbDark), "浅色");
+    gtk_box_pack_start(GTK_BOX(box), rbDark, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(box), rbLight, FALSE, FALSE, 0);
+    if (g_settings.theme == 0) gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(rbDark), TRUE);
+    else                        gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(rbLight), TRUE);
+
+    // 语言
+    GtkWidget* langLabel = gtk_label_new("语言 / Language");
+    gtk_label_set_xalign(GTK_LABEL(langLabel), 0.0f);
+    gtk_box_pack_start(GTK_BOX(box), langLabel, FALSE, FALSE, 4);
+
+    GtkWidget* rbZh = gtk_radio_button_new_with_label(nullptr, "中文");
+    GtkWidget* rbEn = gtk_radio_button_new_with_label_from_widget(
+        GTK_RADIO_BUTTON(rbZh), "English");
+    gtk_box_pack_start(GTK_BOX(box), rbZh, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(box), rbEn, FALSE, FALSE, 0);
+    if (g_settings.lang == LANG_ZH) gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(rbZh), TRUE);
+    else                             gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(rbEn), TRUE);
+
+    gtk_widget_show_all(dlg);
+    int resp = gtk_dialog_run(GTK_DIALOG(dlg));
+
+    if (resp == GTK_RESPONSE_ACCEPT) {
+        g_settings.theme = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(rbDark)) ? 0 : 1;
+        g_settings.lang  = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(rbZh)) ? LANG_ZH : LANG_EN;
+        g_lang = g_settings.lang;
+    }
+    // 不管点了哪个，都算走过了，不再弹
+    g_settings.firstRun = false;
+    SaveSettings();
+    gtk_widget_destroy(dlg);
+}
+
 int main(int argc, char** argv) {
     gtk_init(&argc, &argv);
 
@@ -2574,6 +2827,12 @@ int main(int argc, char** argv) {
 
     gtk_widget_show_all(g_window);
     ApplySettings();
+
+    // 首启向导：只在第一次运行时弹，走完写 firstRun=0 不再打扰
+    if (g_settings.firstRun) {
+        ShowFirstRunWizard();
+    }
+
     gtk_widget_grab_focus(g_textview);
     gtk_main();
     return 0;
