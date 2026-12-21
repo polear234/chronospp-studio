@@ -2,3 +2,7 @@ dist/
 *.exe
 *.o
 *.obj
+
+# Android IDE build artifacts
+/android/app/src/main/assets/chronos.wasm
+/android/app/src/main/assets/template.apk

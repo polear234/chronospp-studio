@@ -154,6 +154,21 @@ tabWidth=4
 
 ## 自己编译
 
+### Windows（用 chpp 构建 .sol）
+
+项目使用 Chronos 自己的解决方案后缀 `Chronos.sol` 与工程后缀 `Chronos.chproj`（文件结构沿用 VCXPROJ XML），用 `chpp` 直接编译：
+
+```bat
+chpp build Chronos.sol
+chpp build Chronos.sol -c Debug --platform x64
+chpp sol Chronos.sol -o dist\ChronosppStudio.exe
+```
+
+- `chpp` 解析 `Chronos.sol` → `Chronos.chproj`，读取 ClCompile、Include 目录、宏、链接库、SubSystem 等设置并调用 g++/clang++ 编译（Windows 下自动补 `-municode`、`-mwindows`、静态运行时等；本机用 MSYS2 MinGW g++ 即可）
+- 默认配置 `Release|x64`，输出：`dist\msvc\x64\Release\ChronosppStudio.exe`
+- 可加 `--cxx <路径>` 或设 `CHPP_CXX` 指定编译器；`--dry-run` 只打印编译命令
+- 当前限制：单工程 Application（不支持 `ProjectReference` 多工程依赖、非 Application 工程及 MSVC `cl.exe` 专有开关）
+
 ### Windows（MinGW-w64）
 
 ```bash
@@ -207,6 +222,23 @@ light.exe -ext WixUIExtension -out ChronosppStudio-1.3.0-windows-amd64.msi \
 - **补全基于文本** — 从当前文档收集标识符，不是语义分析，没有函数签名提示
 - **文件树只显示源码** — 只列 `.chpp`/`.chr`/`.px`，不显示其它类型文件
 - **中文等宽** — 依赖系统字体，中文注释能显示但宽度对齐不如纯英文
+
+## Android IDE
+
+本仓库同时维护 Android 版 Chronospp IDE（`android/`，WebView + WASM + 手工 APK 打包，无需 Gradle）：
+
+```bash
+# 需要 ANDROID_HOME、JDK 17、Android SDK build-tools 34.0.0 与 platform android-34
+cd android
+# 先由 chronos 仓库编译运行资源并放入 app/src/main/assets/：
+#   chronos.wasm（GOOS=js GOARCH=wasm）、chpp-linux-arm64（GOOS=linux GOARCH=arm64）
+./build-apk.sh --template /tmp/template.apk
+cp /tmp/template.apk app/src/main/assets/template.apk
+./build-apk.sh dist/chronos-ide.apk
+```
+
+发布流水线：`chronospp` 仓库 release 工作流的 `package-android` 任务会检出本仓库的 `android/`，
+用 chronos 源码编译 `chronos.wasm` 与 `chpp-linux-arm64`，再生成 APK 并随 Chronospp 发布。
 
 ## 为什么不叫 IDE
 
